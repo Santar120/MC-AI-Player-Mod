@@ -20,12 +20,16 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.listener.SubscribeEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Manages player-skinned NPCs built on top of the vanilla Mannequin entity.
  * Behavior state is stored per-UUID and driven by a server tick event.
  */
 public final class NpcManager {
+    private static final Logger LOGGER = LoggerFactory.getLogger(NpcManager.class);
+
     public enum Behavior {
         IDLE,
         JUMP_IN_CIRCLES,
@@ -624,6 +628,22 @@ public final class NpcManager {
             final MinecraftServer finalServer = server;
             net.minecraft.util.Util.backgroundExecutor().execute(() -> {
                 try {
+                    // Sleep gate: if the NPC's context window has filled past its sleep threshold,
+                    // it "sleeps" first (compacts the session into a continuity summary and runs the
+                    // REM memory-verification pass) instead of taking a normal turn. After sleeping it
+                    // wakes with a small context and can keep going.
+                    final NpcConfig sleepConfig = NpcConfig.load(finalServer);
+                    if (sleepConfig.isConfigured()) {
+                        final NpcAgent probe = new NpcAgent(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
+                        final int usage = probe.estimateContextUsage();
+                        if (usage >= sleepConfig.getSleepThreshold()) {
+                            LOGGER.info("NPC {} is sleeping: context usage {}% >= threshold {}%",
+                                npc.getUUID(), usage, sleepConfig.getSleepThreshold());
+                            final NpcCompaction compaction = new NpcCompaction(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
+                            compaction.sleep();
+                            return; // The next tick will run a normal turn with the compacted context.
+                        }
+                    }
                     runAutonomousTurn(finalServer, npc);
                 } finally {
                     final NpcState s = STATES.get(npc.getUUID());
