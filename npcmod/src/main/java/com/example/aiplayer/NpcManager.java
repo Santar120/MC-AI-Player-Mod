@@ -413,10 +413,11 @@ public final class NpcManager {
                     continue; // Not one of our NPCs (e.g. a vanilla mannequin).
                 }
 
-                // Rebuild a fresh state for this NPC. Autonomy is NOT restored automatically (it is
-                // a per-session toggle); the player can re-enable it with /ai-player enable-autonomy.
+                // Rebuild a fresh state for this NPC, restoring its persisted autonomy flag so the
+                // player doesn't have to re-enable autonomy after every world reload.
                 final NpcState state = new NpcState();
                 state.anchor = mannequin.position();
+                state.autonomous = NpcData.getAutonomous(mannequin);
                 STATES.put(mannequin.getUUID(), state);
 
                 // Re-apply the chunk force-load ticket so the NPC's chunks stay loaded.
@@ -1045,6 +1046,12 @@ public final class NpcManager {
         final NpcState state = STATES.get(mannequin.getUUID());
         if (state != null) {
             state.autonomous = enabled;
+        }
+        // Persist the autonomy flag on the NPC so it survives a world reload (instead of having to
+        // re-enable it every time).
+        NpcData.setAutonomous(mannequin, enabled);
+        if (mannequin.level().getServer() != null) {
+            NpcFileStorage.save(mannequin.level().getServer(), mannequin);
         }
     }
 

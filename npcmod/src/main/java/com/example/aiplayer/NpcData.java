@@ -32,6 +32,7 @@ public final class NpcData {
     private static final String TAG_BED_X = "NpcBedX";
     private static final String TAG_GOAL = "NpcGoal";
     private static final String TAG_BED_Y = "NpcBedY";
+    private static final String TAG_AUTONOMOUS = "NpcAutonomous";
     private static final String TAG_SKILLS = "NpcSkills";
     private static final String TAG_BED_Z = "NpcBedZ";
 
@@ -170,6 +171,20 @@ public final class NpcData {
     public static void setGrow(final Mannequin npc, final boolean grow) {
         final CompoundTag tag = getTag(npc);
         tag.putBoolean(TAG_GROW, grow);
+        setTag(npc, tag);
+    }
+
+    // ---- Autonomy (persisted per-NPC so it survives a world reload) ----
+
+    /** Returns whether the NPC has autonomy enabled (persisted across reloads). */
+    public static boolean getAutonomous(final Mannequin npc) {
+        return getTag(npc).getBooleanOr(TAG_AUTONOMOUS, false);
+    }
+
+    /** Sets whether the NPC has autonomy enabled (persisted across reloads). */
+    public static void setAutonomous(final Mannequin npc, final boolean autonomous) {
+        final CompoundTag tag = getTag(npc);
+        tag.putBoolean(TAG_AUTONOMOUS, autonomous);
         setTag(npc, tag);
     }
 
