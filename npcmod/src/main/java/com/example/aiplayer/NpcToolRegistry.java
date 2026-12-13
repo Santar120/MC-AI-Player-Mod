@@ -65,6 +65,7 @@ public final class NpcToolRegistry {
         tools.add(new PlaceBlockTool());
         tools.add(new EatTool());
         tools.add(new MoveTool());
+        tools.add(new GatherTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -858,6 +859,142 @@ public final class NpcToolRegistry {
                 ? " There is solid ground beneath you (" + below.getBlock().getName().getString() + ")."
                 : " WARNING: there is no solid ground beneath you — you may be on a ledge or falling.");
             return sb.toString();
+        }
+    }
+
+    /**
+     * gather — mine a whole resource (e.g. an entire tree, or a vein of a block) in ONE action,
+     * instead of breaking it block-by-block. The NPC scans a radius around itself for the target
+     * block type, breaks them all (collecting the drops), and reports what it gathered. This is how
+     * the NPC efficiently gathers wood/stone/dirt for building.
+     */
+    private final class GatherTool implements Tool {
+        /** How far (in blocks) from the NPC to scan for the target resource. */
+        private static final int SCAN_RADIUS = 8;
+        /** Safety cap on how many blocks one gather call will break. */
+        private static final int MAX_BLOCKS = 64;
+
+        @Override
+        public String name() {
+            return "gather";
+        }
+
+        @Override
+        public String description() {
+            return "Gather a whole resource in one action — e.g. chop down an entire tree, or mine a "
+                + "vein of stone — instead of breaking it block by block. Scans a radius around you for "
+                + "the target block and breaks them all, collecting the drops. Use 'wood' or 'logs' to "
+                + "chop trees, 'stone'/'cobblestone' for stone, 'dirt' for dirt, or any block name.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject resource = new JsonObject();
+            resource.addProperty("type", "string");
+            resource.addProperty("description", "What to gather: 'wood'/'logs' (trees), 'stone', 'dirt', or any block name.");
+            properties.add("resource", resource);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("resource");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String resource = arguments.has("resource") ? arguments.get("resource").getAsString().trim().toLowerCase() : "";
+            if (resource.isEmpty()) {
+                return "Error: 'resource' is required (e.g. 'wood', 'stone', 'dirt').";
+            }
+
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+
+            // Resolve the target block(s) to gather. "wood"/"logs" maps to the LOGS tag (all tree trunks);
+            // otherwise try to resolve the given name to a block.
+            final java.util.function.Predicate<net.minecraft.world.level.block.Block> matcher;
+            final String displayName;
+            if (resource.equals("wood") || resource.equals("logs") || resource.equals("log")) {
+                matcher = block -> block.defaultBlockState().is(net.minecraft.tags.BlockTags.LOGS);
+                displayName = "wood (logs)";
+            } else {
+                final net.minecraft.resources.Identifier blockId = resolveBlockId(resource);
+                if (blockId == null) {
+                    return "Error: I don't recognize the resource '" + resource + "'. Try 'wood', 'stone', 'dirt', or an exact block name.";
+                }
+                final net.minecraft.world.level.block.Block targetBlock = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId);
+                if (targetBlock == null) {
+                    return "Error: couldn't find a block named '" + resource + "'.";
+                }
+                matcher = block -> block == targetBlock;
+                displayName = resource;
+            }
+
+            // Scan a radius around the NPC for matching blocks and break them, collecting the drops.
+            int broken = 0;
+            final int radius = SCAN_RADIUS;
+            outer:
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        if (broken >= MAX_BLOCKS) {
+                            break outer;
+                        }
+                        final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                        final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                        if (state.isAir() || !matcher.test(state.getBlock())) {
+                            continue;
+                        }
+                        // Break the block and collect its drops into the NPC's inventory.
+                        if (level.destroyBlock(pos, true, npc, 0)) {
+                            broken++;
+                            NpcData.addExhaustion(npc, 0.005F);
+                        }
+                    }
+                }
+            }
+
+            if (broken == 0) {
+                return "I couldn't find any " + displayName + " within " + SCAN_RADIUS + " blocks of me. Try moving closer to one.";
+            }
+
+            // Gather the dropped items into the NPC's inventory.
+            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(radius + 2.0, radius + 2.0, radius + 2.0);
+            int collected = 0;
+            for (final net.minecraft.world.entity.item.ItemEntity itemEntity :
+                    level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area, e -> !e.isRemoved())) {
+                final net.minecraft.world.item.ItemStack stack = itemEntity.getItem();
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                final int leftover = NpcData.addItem(npc, stack);
+                if (leftover <= 0) {
+                    itemEntity.discard();
+                    collected++;
+                } else if (leftover < stack.getCount()) {
+                    itemEntity.setItem(stack.copyWithCount(leftover));
+                    collected++;
+                }
+            }
+
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return "Gathered " + broken + " " + displayName + " block(s) and collected " + collected + " item stack(s).";
+        }
+
+        /** Resolves a resource name to a block registry id, trying common suffixes. Returns null if not found. */
+        private net.minecraft.resources.Identifier resolveBlockId(final String name) {
+            final net.minecraft.resources.Identifier direct = net.minecraft.resources.Identifier.tryParse("minecraft:" + name);
+            if (direct != null && net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(direct)) {
+                return direct;
+            }
+            // Try a few common variations (e.g. "stone" -> "cobblestone" is NOT auto-mapped; only exact).
+            return null;
         }
     }
 
