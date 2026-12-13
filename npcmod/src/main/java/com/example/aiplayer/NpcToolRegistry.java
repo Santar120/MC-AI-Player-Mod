@@ -23,6 +23,20 @@ public final class NpcToolRegistry {
     private final Mannequin npc;
     private final List<Tool> tools = new ArrayList<>();
 
+    /**
+     * Command roots that AI Players are NOT allowed to run via run_command. These change the server
+     * or other entities (time, weather, giving items, teleporting, summoning, killing, editing blocks)
+     * and are exactly the abuse the NPC was doing. Inspect-only commands (data get/query, etc.) remain
+     * allowed so the NPC can read its own state.
+     */
+    private static final java.util.Set<String> BLOCKED_COMMAND_ROOTS = java.util.Set.of(
+        "time", "weather", "give", "tp", "teleport", "summon", "kill", "setblock", "fill", "setworldspawn",
+        "gamemode", "difficulty", "effect", "enchant", "xp", "experience", "clear", "replaceitem", "item",
+        "op", "deop", "ban", "kick", "whitelist", "reload", "stop", "save-off", "save-on", "forceload",
+        "spreadplayers", "ride", "schedule", "function", "tag", "scoreboard", "team", "title", "tellraw",
+        "w", "msg", "me", "help", "list", "debug", "place", "setidblock", "clone"
+    );
+
     /** One callable capability. */
     public interface Tool {
         String name();
@@ -46,6 +60,9 @@ public final class NpcToolRegistry {
         tools.add(new SayTool());
         tools.add(new LookAroundTool());
         tools.add(new PerceiveTool());
+        tools.add(new MineBlockTool());
+        tools.add(new PlaceBlockTool());
+        tools.add(new EatTool());
         tools.add(new RunCommandTool());
     }
 
@@ -351,10 +368,18 @@ public final class NpcToolRegistry {
             final net.minecraft.core.Direction facing = npc.getDirection();
             final net.minecraft.world.level.Level level = npc.level();
             final StringBuilder sb = new StringBuilder();
+            final int hunger = NpcData.getHunger(npc);
 
             // Position and facing.
             sb.append(String.format("You are at x=%d, y=%d, z=%d, facing %s.%n",
                 feet.getX(), feet.getY(), feet.getZ(), facing.getName()));
+
+            // Health and hunger (so the NPC knows its own survival state).
+            sb.append(String.format("Health: %.1f/%.1f. Hunger: %d/20.%n",
+                npc.getHealth(), npc.getMaxHealth(), hunger));
+            if (hunger <= 6) {
+                sb.append("You are HUNGRY — use the eat tool to eat food from your inventory.%n");
+            }
 
             // Light level at the NPC's position.
             final int light = level.getRawBrightness(feet, 0);
@@ -395,13 +420,330 @@ public final class NpcToolRegistry {
             if (entityCount == 0) {
                 sb.append("(none)");
             }
-            sb.append("\n");
+            sb.append("%n");
+
+            // Inventory summary, so the NPC can see what it actually has (food, materials, etc.).
+            sb.append("Your inventory: ").append(describeInventory()).append("%n");
 
             return sb.toString();
         }
 
+        /** Builds a compact human-readable summary of the NPC's inventory contents. */
+        private String describeInventory() {
+            final StringBuilder inv = new StringBuilder();
+            int entries = 0;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                if (entries > 0) {
+                    inv.append(", ");
+                }
+                inv.append(stack.getCount()).append("x ").append(stack.getDisplayName().getString());
+                entries++;
+                if (entries >= 12) {
+                    inv.append(", ...");
+                    break;
+                }
+            }
+            return entries == 0 ? "(empty)" : inv.toString();
+        }
+
         private String describeBlock(final net.minecraft.world.level.block.state.BlockState state) {
             return state.getBlock().getName().getString();
+        }
+    }
+
+    /**
+     * mine_block — break the block directly in front of the NPC (or at a given relative offset),
+     * dropping its resources into the NPC's inventory. This is how the NPC gathers materials
+     * (e.g. mining wood to build with).
+     */
+    private final class MineBlockTool implements Tool {
+        @Override
+        public String name() {
+            return "mine_block";
+        }
+
+        @Override
+        public String description() {
+            return "Mine (break) the block directly in front of you and collect its drops into your "
+                + "inventory. Use this to gather materials like wood, stone, or dirt. You can mine the "
+                + "block you face, or one to your left/right/above/below.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject direction = new JsonObject();
+            direction.addProperty("type", "string");
+            direction.addProperty("description", "Which block to mine relative to you: front (default), left, right, up, down, or below.");
+            direction.addProperty("enum", "");
+            final JsonArray dirs = new JsonArray();
+            dirs.add("front");
+            dirs.add("left");
+            dirs.add("right");
+            dirs.add("up");
+            dirs.add("down");
+            dirs.add("below");
+            direction.add("enum", dirs);
+            properties.add("direction", direction);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos feet = npc.blockPosition();
+            final net.minecraft.core.Direction facing = npc.getDirection();
+
+            final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
+            net.minecraft.core.BlockPos target;
+            switch (dirArg) {
+                case "left" -> target = feet.relative(facing.getClockWise());
+                case "right" -> target = feet.relative(facing.getCounterClockWise());
+                case "up" -> target = feet.relative(net.minecraft.core.Direction.UP);
+                case "down" -> target = feet.relative(net.minecraft.core.Direction.DOWN);
+                case "below" -> target = feet.below();
+                default -> target = feet.relative(facing); // front
+            }
+
+            final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(target);
+            if (state.isAir()) {
+                return "There is no block to mine at that position (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+
+            final String blockName = state.getBlock().getName().getString();
+            // Break the block and drop its resources; collect the drops into the NPC's inventory.
+            final boolean broke = level.destroyBlock(target, true, npc, 0);
+            if (!broke) {
+                return "Failed to mine the " + blockName + ".";
+            }
+
+            // Mining costs exhaustion (vanilla: 0.005 per block), which drains hunger over time.
+            NpcData.addExhaustion(npc, 0.005F);
+
+            // Gather the dropped items into the NPC's inventory.
+            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(2.0, 2.0, 2.0);
+            int collected = 0;
+            for (final net.minecraft.world.entity.item.ItemEntity itemEntity :
+                    level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area, e -> !e.isRemoved())) {
+                final net.minecraft.world.item.ItemStack stack = itemEntity.getItem();
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                final int leftover = NpcData.addItem(npc, stack);
+                if (leftover <= 0) {
+                    itemEntity.discard();
+                    collected++;
+                } else if (leftover < stack.getCount()) {
+                    itemEntity.setItem(stack.copyWithCount(leftover));
+                    collected++;
+                }
+            }
+
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return "Mined the " + blockName + " and collected " + collected + " item stack(s).";
+        }
+    }
+
+    /**
+     * place_block — place a block from the NPC's inventory in front of it (or at a relative offset).
+     * This is how the NPC builds structures.
+     */
+    private final class PlaceBlockTool implements Tool {
+        @Override
+        public String name() {
+            return "place_block";
+        }
+
+        @Override
+        public String description() {
+            return "Place a block from your inventory in front of you (or to your left/right/above/below) "
+                + "to build. Specify the block by its registry id (e.g. minecraft:oak_planks). You must "
+                + "have that block in your inventory.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject block = new JsonObject();
+            block.addProperty("type", "string");
+            block.addProperty("description", "The block registry id to place (e.g. minecraft:oak_planks).");
+            properties.add("block", block);
+            final JsonObject direction = new JsonObject();
+            direction.addProperty("type", "string");
+            direction.addProperty("description", "Where to place relative to you: front (default), left, right, up, down, or below.");
+            direction.addProperty("enum", "");
+            final JsonArray dirs = new JsonArray();
+            dirs.add("front");
+            dirs.add("left");
+            dirs.add("right");
+            dirs.add("up");
+            dirs.add("down");
+            dirs.add("below");
+            direction.add("enum", dirs);
+            properties.add("direction", direction);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("block");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String blockArg = arguments.has("block") ? arguments.get("block").getAsString() : "";
+            if (blockArg.isEmpty()) {
+                return "Error: 'block' is required.";
+            }
+
+            final net.minecraft.resources.Identifier blockId = net.minecraft.resources.Identifier.parse(blockArg);
+            final net.minecraft.world.level.block.Block block = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId);
+            if (block == null) {
+                return "Unknown block: " + blockArg;
+            }
+
+            // Find the block in the NPC's inventory and consume one.
+            int foundSlot = -1;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                final net.minecraft.world.item.Item item = stack.getItem();
+                if (item instanceof net.minecraft.world.item.BlockItem blockItem && blockItem.getBlock() == block) {
+                    foundSlot = slot;
+                    break;
+                }
+            }
+            if (foundSlot < 0) {
+                return "You do not have " + blockArg + " in your inventory. Gather it first (e.g. by mining).";
+            }
+
+            final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, foundSlot);
+            stack.shrink(1);
+            NpcData.setItem(npc, foundSlot, stack);
+
+            // Determine the placement position.
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos feet = npc.blockPosition();
+            final net.minecraft.core.Direction facing = npc.getDirection();
+            final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
+            net.minecraft.core.BlockPos target;
+            switch (dirArg) {
+                case "left" -> target = feet.relative(facing.getClockWise());
+                case "right" -> target = feet.relative(facing.getCounterClockWise());
+                case "up" -> target = feet.relative(net.minecraft.core.Direction.UP);
+                case "down" -> target = feet.relative(net.minecraft.core.Direction.DOWN);
+                case "below" -> target = feet.below();
+                default -> target = feet.relative(facing); // front
+            }
+
+            final boolean placed = level.setBlock(target, block.defaultBlockState(), 3, 512);
+            if (!placed) {
+                return "Failed to place the block at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return "Placed " + blockArg + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+        }
+    }
+
+    /**
+     * eat — consume a food item from the NPC's inventory to restore hunger. This is how the NPC
+     * feeds itself when hungry (instead of relying on a designated food item).
+     */
+    private final class EatTool implements Tool {
+        @Override
+        public String name() {
+            return "eat";
+        }
+
+        @Override
+        public String description() {
+            return "Eat a food item from your inventory to restore hunger. Specify the item by name "
+                + "(e.g. 'bread', 'apple', 'cooked_beef'), or omit it to eat the first edible food you "
+                + "have. Only works on items that are actually food.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject item = new JsonObject();
+            item.addProperty("type", "string");
+            item.addProperty("description", "Optional: the item to eat (e.g. 'bread'). Omit to eat the first food available.");
+            properties.add("item", item);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String wanted = arguments.has("item") ? arguments.get("item").getAsString().trim().toLowerCase() : "";
+
+            // Find a food slot: prefer the requested item, else the first edible stack.
+            int foodSlot = -1;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (stack.isEmpty() || !isFood(stack)) {
+                    continue;
+                }
+                if (wanted.isEmpty()) {
+                    foodSlot = slot;
+                    break;
+                }
+                final String itemName = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+                if (itemName.equals(wanted) || stack.getDisplayName().getString().toLowerCase().contains(wanted)) {
+                    foodSlot = slot;
+                    break;
+                }
+            }
+
+            if (foodSlot < 0) {
+                return wanted.isEmpty()
+                    ? "You have no edible food in your inventory."
+                    : "You have no '" + wanted + "' (or other food) to eat.";
+            }
+
+            final net.minecraft.world.item.ItemStack foodStack = NpcData.getItem(npc, foodSlot);
+            final net.minecraft.world.food.FoodProperties foodProperties = foodStack.get(net.minecraft.core.component.DataComponents.FOOD);
+            final int nutrition = foodProperties != null ? foodProperties.nutrition() : 4;
+
+            // Restore hunger (capped at 20) and consume one item.
+            final int before = NpcData.getHunger(npc);
+            NpcData.setHunger(npc, Math.min(20, before + nutrition));
+            foodStack.shrink(1);
+            NpcData.setItem(npc, foodSlot, foodStack);
+
+            // Hold the food in the NPC's main hand briefly for visual feedback.
+            npc.setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, foodStack.copyWithCount(1));
+
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            final String eatenName = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(foodStack.getItem()).getPath();
+            return "Ate " + eatenName + ". Hunger " + before + "/20 -> " + NpcData.getHunger(npc) + "/20.";
+        }
+
+        /** Returns true if the stack is an edible food item. */
+        private boolean isFood(final net.minecraft.world.item.ItemStack stack) {
+            return stack.get(net.minecraft.core.component.DataComponents.FOOD) != null;
         }
     }
 
@@ -417,8 +759,10 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Run a Minecraft command (without the leading slash). Use this for any built-in "
-                + "command such as time, weather, give, tp, summon, say, etc. Example: 'time set day'.";
+            return "Run a harmless, local Minecraft command (without the leading slash) and get its "
+                + "output back. Good for inspecting your own state, e.g. 'data get entity @s Inventory'. "
+                + "Server-changing commands (time, weather, give, tp, summon, kill, setblock, fill, etc.) "
+                + "are blocked — use the dedicated tools (mine_block, place_block, eat, say) instead.";
         }
 
         @Override
@@ -445,15 +789,59 @@ public final class NpcToolRegistry {
                 return "Error: 'command' is required.";
             }
 
+            // Block server-changing / admin commands. The NPC should only inspect its own local state.
+            final String root = command.split("\\s+", 2)[0].toLowerCase();
+            if (BLOCKED_COMMAND_ROOTS.contains(root)) {
+                return "Error: the command '/" + root + "' is blocked for AI Players (server-changing commands "
+                    + "are not allowed). Use the dedicated tools (mine_block, place_block, eat, say) instead.";
+            }
+
             try {
-                // Build a command source for the NPC's level so the command runs in the right context.
+                // Build a command source for the NPC's level, positioned at the NPC, so the command
+                // runs in the right context and '@s' refers to the NPC.
                 final net.minecraft.server.level.ServerLevel level =
                     (net.minecraft.server.level.ServerLevel) npc.level();
-                final net.minecraft.commands.CommandSourceStack source = server.createCommandSourceStack(level);
+                final net.minecraft.commands.CommandSourceStack baseSource = server.createCommandSourceStack(level);
+                final net.minecraft.commands.CommandSourceStack source = baseSource
+                    .withEntity(npc)
+                    .withPosition(npc.position())
+                    .withRotation(npc.getRotationVector());
+
+                // Capture whatever the command sends back (e.g. '/data get entity @s Inventory' output)
+                // by installing a CommandSource that collects system messages.
+                final StringBuilder output = new StringBuilder();
+                final net.minecraft.commands.CommandSourceStack capturingSource = source.withSource(new net.minecraft.commands.CommandSource() {
+                    @Override
+                    public void sendSystemMessage(final Component message) {
+                        if (output.length() > 0) {
+                            output.append("\n");
+                        }
+                        output.append(message.getString());
+                    }
+
+                    @Override
+                    public boolean acceptsSuccess() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean acceptsFailure() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean shouldInformAdmins() {
+                        return false;
+                    }
+                });
 
                 // Execute the command (performPrefixedCommand handles parsing + the leading slash).
-                server.getCommands().performPrefixedCommand(source, command);
-                return "Command executed: /" + command;
+                server.getCommands().performPrefixedCommand(capturingSource, command);
+
+                if (output.length() == 0) {
+                    return "Command '/" + command + "' executed (no output).";
+                }
+                return "Command '/" + command + "' output:\n" + output;
             } catch (final Exception e) {
                 return "Error running command: " + e.getMessage();
             }

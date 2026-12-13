@@ -60,7 +60,7 @@ public final class NpcAgent {
         final JsonArray toolSpecs = tools.specs();
 
         int step = 0;
-        final int maxSteps = 8;
+        final int maxSteps = 4;
         while (step < maxSteps) {
             step++;
 
@@ -141,6 +141,19 @@ public final class NpcAgent {
         system.addProperty("content", buildSystemPrompt(memories));
         messages.add(system);
 
+        // Recent chat heard from nearby players, so the NPC can see and respond to it.
+        final java.util.List<String> recentChat = NpcManager.getRecentChat(npc.getUUID());
+        if (!recentChat.isEmpty()) {
+            final StringBuilder chatSb = new StringBuilder("Recent chat from nearby players (respond to what they actually said):\n");
+            for (final String line : recentChat) {
+                chatSb.append("- ").append(line).append("\n");
+            }
+            final JsonObject chatMsg = new JsonObject();
+            chatMsg.addProperty("role", "system");
+            chatMsg.addProperty("content", chatSb.toString());
+            messages.add(chatMsg);
+        }
+
         // Continuity summary (the latest non-archived summary message).
         for (final NpcSession msg : session) {
             if (msg.role.equals(NpcSession.ROLE_SUMMARY) && !msg.archived) {
@@ -165,13 +178,33 @@ public final class NpcAgent {
         return messages;
     }
 
-    /** Builds the system prompt, including the NPC's identity and recalled memories. */
+    /** Builds the system prompt, including the NPC's identity, survival state, and recalled memories. */
     private String buildSystemPrompt(final List<NpcMemory> memories) {
-        final String name = npc.getCustomName() != null ? npc.getCustomName().getString() : "an AI Player NPC";
+        final String name = npc.getCustomName() != null ? npc.getCustomName().getString() : "an AI Player";
+        final int hunger = NpcData.getHunger(npc);
         final StringBuilder sb = new StringBuilder();
-        sb.append("You are ").append(name).append(", a player-like NPC living in a Minecraft world. ");
-        sb.append("You can move, look around, build, gather resources, eat, chat with players, and remember things. ");
+        sb.append("You are ").append(name).append(", a player-like AI living in a Minecraft world. ");
+        sb.append("You can move, look around, mine and gather resources, build, eat, chat with players, and remember things. ");
         sb.append("Act autonomously and stay in character. Use your tools to interact with the world.\n\n");
+
+        // Survival state so the NPC is aware of hunger/health without needing to call perceive.
+        sb.append("Your current state: health ").append(String.format("%.1f", npc.getHealth()))
+            .append("/").append(String.format("%.1f", npc.getMaxHealth()))
+            .append(", hunger ").append(hunger).append("/20.");
+        if (hunger <= 6) {
+            sb.append(" You are HUNGRY — use the eat tool to eat food from your inventory right away.");
+        }
+        sb.append("\n\n");
+
+        // Behavioral guidance to prevent the runaway-loop / command-abuse issues.
+        sb.append("Important rules:\n");
+        sb.append("- Do NOT repeat the same action or message you already did recently. If you already said hello, do not say it again. Vary your behavior.\n");
+        sb.append("- You only get ONE turn every 30 seconds. Make it count: pick ONE concrete action, not a burst of many.\n");
+        sb.append("- run_command is BLOCKED for server-changing commands (time, weather, give, tp, summon, kill, setblock, fill). It only works for inspecting your own state, e.g. 'data get entity @s Inventory'. Use mine_block/place_block/eat/say for actions.\n");
+        sb.append("- To build, you must first GATHER materials (mine wood, collect blocks). Do not expect items to appear out of nowhere.\n");
+        sb.append("- When hungry, EAT food you already have (use the eat tool) instead of asking others for it.\n");
+        sb.append("- Prefer concrete actions (mine, gather, build, eat, talk) over idle 'hello' messages.\n");
+        sb.append("- When a player talks to you, respond meaningfully to what they actually said.\n\n");
 
         if (!memories.isEmpty()) {
             sb.append("Your memories (durable facts you carry across sessions):\n");

@@ -47,24 +47,45 @@ public final class NpcCommand {
             )
             .then(
                 Commands.literal("setbehavior")
-                    .then(Commands.argument("behavior", StringArgument.word()).executes(NpcCommand::setBehavior))
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("behavior", StringArgument.word()).executes(NpcCommand::setBehavior)))
             )
             .then(
                 Commands.literal("setradius")
-                    .then(Commands.argument("radius", IntegerArgument.integer(1, 64)).executes(NpcCommand::setRadius))
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("radius", IntegerArgument.integer(1, 64)).executes(NpcCommand::setRadius)))
             )
             .then(
                 Commands.literal("setjump")
-                    .then(Commands.argument("jump", StringArgument.word()).executes(NpcCommand::setJump))
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("jump", StringArgument.word()).executes(NpcCommand::setJump)))
             )
             .then(
                 Commands.literal("skin")
-                    .then(Commands.argument("name", StringArgument.word()).executes(NpcCommand::setSkin))
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("name", StringArgument.word()).executes(NpcCommand::setSkin)))
             )
-            .then(Commands.literal("feed").executes(NpcCommand::feed))
-            .then(Commands.literal("inventory").executes(NpcCommand::openInventory))
-            .then(Commands.literal("enable-autonomy").executes(NpcCommand::enableAutonomy))
-            .then(Commands.literal("disable-autonomy").executes(NpcCommand::disableAutonomy))
+            .then(
+                Commands.literal("setfood")
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("item", StringArgument.word()).executes(NpcCommand::setFood)))
+            )
+            .then(
+                Commands.literal("feed")
+                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::feed))
+            )
+            .then(
+                Commands.literal("inventory")
+                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::openInventory))
+            )
+            .then(
+                Commands.literal("enable-autonomy")
+                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::enableAutonomy))
+            )
+            .then(
+                Commands.literal("disable-autonomy")
+                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::disableAutonomy))
+            )
             .then(
                 Commands.literal("config")
                     .then(Commands.literal("set")
@@ -115,45 +136,55 @@ public final class NpcCommand {
 
         final net.minecraft.world.entity.decoration.Mannequin spawned = NpcManager.spawnNpc(source.getLevel(), name, profile, position, yaw);
         if (spawned == null) {
-            source.sendFailure(Component.literal("Failed to spawn NPC '" + name + "' (could not add entity to world)"));
+            source.sendFailure(Component.literal("Failed to spawn AI Player '" + name + "' (could not add entity to world)"));
             return 0;
         }
         // Persist the new NPC to disk immediately.
         NpcManager.forceSave(source.getLevel());
         final UUID spawnedUuid = spawned.getUUID();
-        source.sendSuccess(() -> Component.literal("Added AI Player NPC '" + name + "' [" + spawnedUuid + "]"), true);
+        source.sendSuccess(() -> Component.literal("Added AI Player '" + name + "' [" + spawnedUuid + "]"), true);
         return 1;
     }
 
     private static int setBehavior(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final NpcManager.NpcState state = requireNpcState(source);
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final NpcManager.NpcState state = NpcManager.getState(mannequin.getUUID());
         final String behaviorName = StringArgument.getString(ctx, "behavior");
         state.behavior = NpcManager.Behavior.byName(behaviorName);
-        source.sendSuccess(() -> Component.literal("NPC behavior set to " + state.behavior.name()), true);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' behavior set to " + state.behavior.name()), true);
         return 1;
     }
 
     private static int setRadius(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final NpcManager.NpcState state = requireNpcState(source);
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final NpcManager.NpcState state = NpcManager.getState(mannequin.getUUID());
         state.radius = IntegerArgument.getInteger(ctx, "radius");
-        source.sendSuccess(() -> Component.literal("NPC circle radius set to " + state.radius), true);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' circle radius set to " + state.radius), true);
         return 1;
     }
 
     private static int setJump(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final NpcManager.NpcState state = requireNpcState(source);
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final NpcManager.NpcState state = NpcManager.getState(mannequin.getUUID());
         final String jumpArg = StringArgument.getString(ctx, "jump");
         state.jumping = jumpArg.equalsIgnoreCase("true") || jumpArg.equalsIgnoreCase("yes") || jumpArg.equals("1");
-        source.sendSuccess(() -> Component.literal("NPC jumping set to " + state.jumping), true);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' jumping set to " + state.jumping), true);
         return 1;
     }
 
     private static int setSkin(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final Entity entity = source.getEntityOrException();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
         final String name = StringArgument.getString(ctx, "name");
 
         final ResolvableProfile profile;
@@ -164,8 +195,30 @@ public final class NpcCommand {
             profile = ResolvableProfile.createUnresolved(name);
         }
 
-        entity.setComponent(net.minecraft.core.component.DataComponents.PROFILE, profile);
-        source.sendSuccess(() -> Component.literal("NPC skin set to '" + name + "'"), true);
+        mannequin.setComponent(net.minecraft.core.component.DataComponents.PROFILE, profile);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' skin set to '" + name + "'"), true);
+        return 1;
+    }
+
+    /** Designates the NPC's food item (the NPC auto-eats it when hunger is low). */
+    private static int setFood(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final String itemArg = StringArgument.getString(ctx, "item");
+
+        // Validate the item exists in the registry.
+        final net.minecraft.resources.Identifier itemId = net.minecraft.resources.Identifier.parse(itemArg);
+        final net.minecraft.world.item.Item item = net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(itemId);
+        if (item == null) {
+            throw new SimpleCommandExceptionType(Component.literal("Unknown item: " + itemArg)).create();
+        }
+
+        NpcData.setFoodItem(mannequin, itemId.toString());
+        NpcFileStorage.save(source.getServer(), mannequin);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' food set to '" + itemId + "' (auto-eats when hunger < " + NpcManager.AUTO_EAT_THRESHOLD + ")"), true);
         return 1;
     }
 
@@ -176,7 +229,7 @@ public final class NpcCommand {
         // Find the NPC by GUID (UUID) or by name (custom name).
         final Entity entity = findNpcByTarget(source, target);
         if (entity == null) {
-            throw new SimpleCommandExceptionType(Component.literal("No AI Player NPC found matching '" + target + "'")).create();
+            throw new SimpleCommandExceptionType(Component.literal("No AI Player found matching '" + target + "'")).create();
         }
 
         final UUID npcUuid = entity.getUUID();
@@ -192,12 +245,12 @@ public final class NpcCommand {
         NpcManager.forceSave(source.getLevel());
         // Delete the NPC's readable JSON folder (AI-player/<uuid>/).
         NpcFileStorage.delete(source.getServer(), npcUuid);
-        source.sendSuccess(() -> Component.literal("Removed AI Player NPC '" + npcName + "' (" + npcUuid + ")"), true);
+        source.sendSuccess(() -> Component.literal("Removed AI Player '" + npcName + "' (" + npcUuid + ")"), true);
         return 1;
     }
 
     /**
-     * Finds a tracked AI Player NPC by GUID (UUID string) or by name (custom name, case-insensitive).
+     * Finds a tracked AI Player by GUID (UUID string) or by name (custom name, case-insensitive).
      * Returns null if no match is found.
      */
     private static Entity findNpcByTarget(final CommandSourceStack source, final String target) {
@@ -230,14 +283,19 @@ public final class NpcCommand {
 
     private static int list(final CommandContext<CommandSourceStack> ctx) {
         final CommandSourceStack source = ctx.getSource();
-        final StringBuilder sb = new StringBuilder("Active AI Player NPCs:");
+        final StringBuilder sb = new StringBuilder("Active AI Players:");
         int live = 0;
         for (final UUID uuid : NpcManager.trackedUuids()) {
             for (final net.minecraft.server.level.ServerLevel level : source.getServer().getAllLevels()) {
                 final Entity entity = level.getEntity(uuid);
                 if (entity != null) {
                     final String name = entity.getCustomName() != null ? entity.getCustomName().getString() : "(unnamed)";
+                    final int hunger = entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin
+                        ? NpcData.getHunger(mannequin) : -1;
                     sb.append("\n - ").append(name).append(" [").append(uuid).append("]");
+                    if (hunger >= 0) {
+                        sb.append(" hunger: ").append(hunger).append("/20");
+                    }
                     live++;
                     break;
                 }
@@ -255,36 +313,51 @@ public final class NpcCommand {
         final Entity entity = source.getEntityOrException();
         final NpcManager.NpcState state = NpcManager.getState(entity.getUUID());
         if (state == null) {
-            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
+            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player")).create();
         }
         return state;
     }
 
-    /** Feeds the looked-at NPC, restoring its hunger. */
+    /**
+     * Resolves a command target (name or GUID) to a tracked AI Player mannequin. Throws a
+     * command error if no NPC matches.
+     */
+    private static net.minecraft.world.entity.decoration.Mannequin requireNpcByTarget(
+        final CommandSourceStack source, final String target
+    ) throws CommandSyntaxException {
+        final Entity entity = findNpcByTarget(source, target);
+        if (entity == null) {
+            throw new SimpleCommandExceptionType(Component.literal("No AI Player found matching '" + target + "'")).create();
+        }
+        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
+            throw new SimpleCommandExceptionType(Component.literal("The entity '" + target + "' is not an AI Player")).create();
+        }
+        return mannequin;
+    }
+
+    /** Feeds the targeted NPC, restoring its hunger. */
     private static int feed(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final Entity entity = source.getEntityOrException();
-        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
-            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
-        }
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
         NpcData.setHunger(mannequin, 20);
         NpcFileStorage.save(source.getServer(), mannequin);
-        source.sendSuccess(() -> Component.literal("Fed the NPC"), true);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("Fed AI Player '" + npcName + "'"), true);
         return 1;
     }
 
-    /** Opens the looked-at NPC's inventory as a container UI for the executing player. */
+    /** Opens the targeted NPC's inventory as a container UI for the executing player. */
     private static int openInventory(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final Entity entity = source.getEntityOrException();
-        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
-            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
-        }
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
         final net.minecraft.server.level.ServerPlayer player = source.getPlayerOrException();
         player.openMenu(new net.minecraft.world.MenuProvider() {
             @Override
             public Component getDisplayName() {
-                return mannequin.getCustomName() != null ? mannequin.getCustomName() : Component.literal("AI Player NPC");
+                return Component.literal(npcName + "'s Inventory");
             }
 
             @Override
@@ -299,30 +372,29 @@ public final class NpcCommand {
                 return net.minecraft.world.inventory.ChestMenu.threeRows(containerId, playerInventory, container);
             }
         });
+        source.sendSuccess(() -> Component.literal("Opening inventory of AI Player '" + npcName + "'"), true);
         return 1;
     }
 
-    /** Enables LLM-driven autonomy for the looked-at NPC. */
+    /** Enables LLM-driven autonomy for the targeted NPC. */
     private static int enableAutonomy(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final Entity entity = source.getEntityOrException();
-        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
-            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
-        }
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
         NpcManager.setAutonomy(mannequin, true);
-        source.sendSuccess(() -> Component.literal("Autonomy enabled for the NPC"), true);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("Autonomy enabled for AI Player '" + npcName + "'"), true);
         return 1;
     }
 
-    /** Disables LLM-driven autonomy for the looked-at NPC. */
+    /** Disables LLM-driven autonomy for the targeted NPC. */
     private static int disableAutonomy(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final Entity entity = source.getEntityOrException();
-        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
-            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
-        }
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
         NpcManager.setAutonomy(mannequin, false);
-        source.sendSuccess(() -> Component.literal("Autonomy disabled for the NPC"), true);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("Autonomy disabled for AI Player '" + npcName + "'"), true);
         return 1;
     }
 

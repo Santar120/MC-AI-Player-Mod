@@ -19,6 +19,8 @@ public final class NpcData {
     private static final String TAG_SPAWN_Y = "NpcSpawnY";
     private static final String TAG_SPAWN_Z = "NpcSpawnZ";
     private static final String TAG_INVENTORY = "NpcInventory";
+    private static final String TAG_FOOD_ITEM = "NpcFoodItem";
+    private static final String TAG_EXHAUSTION = "NpcExhaustion";
 
     /** Survival-style inventory size (36 slots, like a player). */
     public static final int INVENTORY_SIZE = 36;
@@ -45,6 +47,57 @@ public final class NpcData {
     public static void setHunger(final Mannequin npc, final int hunger) {
         final CompoundTag tag = getTag(npc);
         tag.putInt(TAG_HUNGER, Math.max(0, Math.min(20, hunger)));
+        setTag(npc, tag);
+    }
+
+    // ---- Exhaustion (vanilla-style hunger drain accumulator) ----
+
+    /** Returns the NPC's current exhaustion level (vanilla: every 4.0 exhaustion = -1 hunger). */
+    public static float getExhaustion(final Mannequin npc) {
+        return getTag(npc).getFloatOr(TAG_EXHAUSTION, 0.0F);
+    }
+
+    /** Sets the NPC's exhaustion level (clamped 0-40, like vanilla). */
+    public static void setExhaustion(final Mannequin npc, final float exhaustion) {
+        final CompoundTag tag = getTag(npc);
+        tag.putFloat(TAG_EXHAUSTION, Math.max(0.0F, Math.min(40.0F, exhaustion)));
+        setTag(npc, tag);
+    }
+
+    /**
+     * Adds exhaustion to the NPC, converting every full 4.0 into -1 hunger (vanilla FoodData.tick
+     * behavior). Returns the resulting hunger level.
+     */
+    public static int addExhaustion(final Mannequin npc, final float amount) {
+        float exhaustion = getExhaustion(npc) + amount;
+        int hunger = getHunger(npc);
+        while (exhaustion > 4.0F) {
+            exhaustion -= 4.0F;
+            hunger = Math.max(0, hunger - 1);
+        }
+        setExhaustion(npc, exhaustion);
+        if (hunger != getHunger(npc)) {
+            setHunger(npc, hunger);
+        }
+        return hunger;
+    }
+
+    // ---- Designated food item ----
+
+    /** Returns the registry id of the NPC's designated food item, or null if none is set. */
+    public static String getFoodItem(final Mannequin npc) {
+        final String food = getTag(npc).getStringOr(TAG_FOOD_ITEM, "");
+        return food.isEmpty() ? null : food;
+    }
+
+    /** Designates the NPC's food item by registry id (e.g. "minecraft:bread"). Pass null/empty to clear. */
+    public static void setFoodItem(final Mannequin npc, final String itemId) {
+        final CompoundTag tag = getTag(npc);
+        if (itemId == null || itemId.isEmpty()) {
+            tag.remove(TAG_FOOD_ITEM);
+        } else {
+            tag.putString(TAG_FOOD_ITEM, itemId);
+        }
         setTag(npc, tag);
     }
 

@@ -58,13 +58,101 @@ public final class NpcManager {
     /** Number of chunks (radius) to force-load around each NPC. */
     public static final int CHUNK_LOADER_RADIUS = 10;
 
+    /** Hunger level (0-20) below which an NPC auto-eats its designated food. */
+    public static final int AUTO_EAT_THRESHOLD = 10;
+
+    /** Ticks between autonomous agent turns (600 ticks = 30 seconds), so the NPC doesn't act too fast. */
+    public static final int AUTONOMY_TURN_INTERVAL = 600;
+
     private static final Map<UUID, NpcState> STATES = new ConcurrentHashMap<>();
+
+    /**
+     * Recent chat messages heard by each NPC (keyed by NPC UUID), so the agent can see what nearby
+     * players said and respond to it. Each entry is a list of "player: message" strings, most recent
+     * last, capped to a small window.
+     */
+    private static final Map<UUID, java.util.List<String>> RECENT_CHAT = new ConcurrentHashMap<>();
+    private static final int RECENT_CHAT_LIMIT = 10;
 
     private NpcManager() {}
 
     public static void register(final FMLJavaModLoadingContext context) {
         TickEvent.ServerTickEvent.Pre.BUS.addListener(NpcManager::onServerTick);
+        net.minecraftforge.event.entity.living.LivingDeathEvent.BUS.addListener(NpcManager::onLivingDeath);
+        net.minecraftforge.event.ServerChatEvent.BUS.addListener(NpcManager::onServerChat);
         NpcCommand.register(context);
+    }
+
+    /**
+     * Captures chat messages from players who are near an AI Player, so the agent can see and
+     * respond to what they said. Only messages from players within range of a tracked NPC are
+     * recorded for that NPC.
+     */
+    private static void onServerChat(final net.minecraftforge.event.ServerChatEvent event) {
+        final net.minecraft.server.level.ServerPlayer player = event.getPlayer();
+        final String message = event.getMessage().getString();
+        if (message == null || message.isEmpty()) {
+            return;
+        }
+
+        final MinecraftServer server = player.level().getServer();
+        if (server == null) {
+            return;
+        }
+        for (final UUID uuid : STATES.keySet()) {
+            // Find the NPC entity for this UUID across all levels.
+            for (final ServerLevel level : server.getAllLevels()) {
+                final Entity entity = level.getEntity(uuid);
+                if (entity instanceof Mannequin && player.distanceTo(entity) < 32) {
+                    final String entry = player.getGameProfile().name() + ": " + message;
+                    final java.util.List<String> chat =
+                        RECENT_CHAT.computeIfAbsent(uuid, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
+                    chat.add(entry);
+                    // Cap the window: keep only the most recent RECENT_CHAT_LIMIT entries.
+                    while (chat.size() > RECENT_CHAT_LIMIT) {
+                        chat.remove(0);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /** Returns the recent chat messages heard by an NPC (most recent last), or an empty list. */
+    public static java.util.List<String> getRecentChat(final UUID uuid) {
+        return RECENT_CHAT.getOrDefault(uuid, java.util.List.of());
+    }
+
+    /** Clears the recent chat for an NPC (e.g. on removal). */
+    public static void clearRecentChat(final UUID uuid) {
+        RECENT_CHAT.remove(uuid);
+    }
+
+    /**
+     * Announces the death of an AI Player in chat, including the cause of death, so players know
+     * what happened (like the death message shown for real players). The message is prefixed with
+     * "AI " so it reads e.g. "AI Steve was slain by Santar120".
+     */
+    private static void onLivingDeath(final net.minecraftforge.event.entity.living.LivingDeathEvent event) {
+        final net.minecraft.world.entity.LivingEntity entity = event.getEntity();
+        if (!(entity instanceof Mannequin)) {
+            return;
+        }
+        // Only announce for tracked AI Players.
+        if (STATES.get(entity.getUUID()) == null) {
+            return;
+        }
+
+        final net.minecraft.world.damagesource.DamageSource source = event.getSource();
+        // The localized death message already includes the victim's name (e.g. "Steve was slain by X").
+        final String deathMessage = source != null ? source.getLocalizedDeathMessage(entity).getString() : "died";
+        final net.minecraft.network.chat.Component message = net.minecraft.network.chat.Component.literal(
+            "AI " + deathMessage
+        );
+        final MinecraftServer server = entity.level().getServer();
+        if (server != null) {
+            server.getPlayerList().broadcastSystemMessage(message, false);
+        }
     }
 
     /**
@@ -208,13 +296,10 @@ public final class NpcManager {
             return;
         }
 
-        // Hunger drains slowly over time.
-        if (state.tick % 80 == 0) {
-            final int hunger = NpcData.getHunger(mannequin);
-            if (hunger > 0) {
-                NpcData.setHunger(mannequin, hunger - 1);
-            }
-        }
+        // Hunger drains ONLY via the vanilla exhaustion model: an NPC that is idle (not sprinting,
+        // swimming, jumping, mining, or attacking) gains no exhaustion and loses no hunger. Activity
+        // adds exhaustion (see addExhaustion); every 4.0 exhaustion costs 1 hunger (handled in NpcData).
+        // A small idle trickle is intentionally omitted to match vanilla, where standing still is free.
 
         final int hunger = NpcData.getHunger(mannequin);
         final float maxHealth = mannequin.getMaxHealth();
@@ -227,6 +312,11 @@ public final class NpcManager {
         // Starvation damage when food is empty.
         if (hunger <= 0 && state.tick % 80 == 0) {
             mannequin.hurt(mannequin.damageSources().starve(), 1.0F);
+        }
+
+        // Auto-eat the designated food when hunger gets low.
+        if (hunger < AUTO_EAT_THRESHOLD && state.tick % 40 == 0) {
+            autoEat(mannequin);
         }
 
         // Pick up nearby items into the NPC's inventory.
@@ -267,6 +357,56 @@ public final class NpcManager {
         // Mirror the updated inventory to the readable JSON folder.
         if (pickedUpAny && level.getServer() != null) {
             NpcFileStorage.save(level.getServer(), mannequin);
+        }
+    }
+
+    /**
+     * Auto-eats the NPC's designated food when hunger is low. The food is taken from the NPC's
+     * inventory (or given to its hand), its nutrition restores hunger, and one item is consumed.
+     * Does nothing if no food item is designated or the NPC has no food available.
+     */
+    private static void autoEat(final Mannequin mannequin) {
+        final String foodId = NpcData.getFoodItem(mannequin);
+        if (foodId == null) {
+            return;
+        }
+
+        final net.minecraft.resources.Identifier itemId = net.minecraft.resources.Identifier.parse(foodId);
+        final net.minecraft.world.item.Item foodItem = net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(itemId);
+        if (foodItem == null) {
+            return; // Designated food no longer exists.
+        }
+
+        // Find the food in the NPC's inventory.
+        int foodSlot = -1;
+        for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+            final net.minecraft.world.item.ItemStack stack = NpcData.getItem(mannequin, slot);
+            if (!stack.isEmpty() && stack.getItem() == foodItem) {
+                foodSlot = slot;
+                break;
+            }
+        }
+        if (foodSlot < 0) {
+            return; // No food available to eat.
+        }
+
+        // Determine the nutrition this food restores.
+        final net.minecraft.world.item.ItemStack foodStack = NpcData.getItem(mannequin, foodSlot);
+        final net.minecraft.world.food.FoodProperties foodProperties = foodStack.get(net.minecraft.core.component.DataComponents.FOOD);
+        final int nutrition = foodProperties != null ? foodProperties.nutrition() : 4;
+
+        // Restore hunger (capped at 20) and consume one item.
+        final int currentHunger = NpcData.getHunger(mannequin);
+        NpcData.setHunger(mannequin, Math.min(20, currentHunger + nutrition));
+        foodStack.shrink(1);
+        NpcData.setItem(mannequin, foodSlot, foodStack);
+
+        // Hold the food in the NPC's main hand for visual feedback.
+        mannequin.setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, foodStack.copyWithCount(1));
+
+        // Mirror to the readable JSON folder.
+        if (mannequin.level().getServer() != null) {
+            NpcFileStorage.save(mannequin.level().getServer(), mannequin);
         }
     }
 
@@ -360,6 +500,9 @@ public final class NpcManager {
             mannequin.setYBodyRot(yaw);
         }
         mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
+        // Walking adds a small amount of exhaustion (vanilla walking on the ground is free, but this
+        // keeps wandering NPCs from starving indefinitely; a gentle trickle).
+        NpcData.addExhaustion(mannequin, 0.02F);
     }
 
     // ---- Autonomy (LLM-driven) ----
@@ -403,8 +546,9 @@ public final class NpcManager {
             }
 
             state.ticksSinceLastTurn++;
-            // Pace autonomous turns: run one every ~100 ticks (5 seconds).
-            if (state.ticksSinceLastTurn < 100) {
+            // Pace autonomous turns: run one every ~200 ticks (10 seconds) so the NPC doesn't
+            // spin in fast, repetitive cycles.
+            if (state.ticksSinceLastTurn < AUTONOMY_TURN_INTERVAL) {
                 continue;
             }
             state.ticksSinceLastTurn = 0;
@@ -437,11 +581,17 @@ public final class NpcManager {
         }
 
         final NpcAgent agent = new NpcAgent(server, npc, config, new com.example.aiplayer.llm.LlmClient());
-        // The NPC "thinks" about its current situation. A passive prompt keeps it acting on the
-        // world without requiring a player to speak.
-        final String prompt = "You are alone in the world right now. Observe your surroundings and decide "
-            + "what to do next. You may move, look around, build, gather, eat, or simply reflect. "
-            + "Act autonomously and stay in character.";
-        agent.runTurn(prompt);
+        // The NPC "thinks" about its current situation. The prompt references its actual survival
+        // state and recent chat so it acts on real circumstances instead of repeating itself.
+        final int hunger = NpcData.getHunger(npc);
+        final StringBuilder prompt = new StringBuilder();
+        prompt.append("Time passes in the world. Consider your current state and recent events, then take ");
+        prompt.append("one concrete action (move, mine/gather, build, eat, or talk). ");
+        prompt.append("Do NOT repeat something you already did or said recently — check your session history. ");
+        if (hunger <= 6) {
+            prompt.append("You are hungry (").append(hunger).append("/20) — prioritize eating. ");
+        }
+        prompt.append("Stay in character and act autonomously.");
+        agent.runTurn(prompt.toString());
     }
 }
