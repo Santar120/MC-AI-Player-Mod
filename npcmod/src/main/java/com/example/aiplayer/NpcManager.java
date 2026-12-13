@@ -693,7 +693,9 @@ public final class NpcManager {
             prompt.append("use set_plan to plan it out, then work through it with advance_plan across turns. ");
         }
         if (hunger <= 6) {
-            prompt.append("You are hungry (").append(hunger).append("/20) — prioritize eating. ");
+            prompt.append("You are hungry (").append(hunger).append("/20). Eating comes FIRST: if you have an active plan, ");
+            prompt.append("pause it (do not abandon it — remember what you were doing), use the eat tool to eat food from your ");
+            prompt.append("inventory until you are no longer hungry, then go back to your original plan and continue where you left off. ");
         }
         prompt.append("Stay in character and act autonomously.");
         agent.runTurn(prompt.toString());

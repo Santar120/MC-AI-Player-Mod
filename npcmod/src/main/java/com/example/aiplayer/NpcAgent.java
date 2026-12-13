@@ -240,7 +240,10 @@ public final class NpcAgent {
             sb.append("Keep working through this plan step by step. After carrying out the current step, ");
             sb.append("check it against your prediction: if reality matches, use advance_plan to move on; ");
             sb.append("if reality diverged (e.g. you expected dirt but hit stone, or you predicted more food than you have), ");
-            sb.append("use cancel_plan and set_plan to replan. Do NOT restart the plan from the beginning each turn.\n\n");
+            sb.append("use cancel_plan and set_plan to replan. Do NOT restart the plan from the beginning each turn.\n");
+            sb.append("You can INTERRUPT your plan for something urgent (e.g. you get hungry, it starts getting dark, a player ");
+            sb.append("needs you): handle the urgent thing first, then go BACK to this plan and continue where you left off — ");
+            sb.append("don't abandon it unless it's genuinely no longer worth doing.\n\n");
         }
 
         if (!memories.isEmpty()) {
