@@ -622,14 +622,7 @@ public final class NpcManager {
             return;
         }
 
-        // Pace: take one walk step every 5 ticks (a quarter-second), like a normal walking cadence.
-        state.walkTickCounter++;
-        if (state.walkTickCounter < 5) {
-            return;
-        }
-        state.walkTickCounter = 0;
-
-        // Nudge the NPC toward the target.
+        // Aim toward the target.
         final double dx = state.walkTarget.x - mannequin.getX();
         final double dz = state.walkTarget.z - mannequin.getZ();
         final double dist = Math.sqrt(dx * dx + dz * dz);
@@ -641,18 +634,23 @@ public final class NpcManager {
             return;
         }
 
-        final double speed = 0.3; // blocks per step
-        mannequin.setDeltaMovement(
-            mannequin.getDeltaMovement().x + (dx / dist) * speed,
-            mannequin.getDeltaMovement().y,
-            mannequin.getDeltaMovement().z + (dz / dist) * speed
-        );
-        mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
+        // Set a STEADY walking velocity toward the target (not an impulse added on top of existing
+        // movement). The NPC's normal physics then carries it smoothly each tick — this is what makes
+        // the walk look like walking instead of a series of shoves. We re-aim every tick so it tracks
+        // the target, and face the direction of travel.
+        final double speed = 0.25; // blocks per tick (a natural walking pace)
+        mannequin.setDeltaMovement((dx / dist) * speed, mannequin.getDeltaMovement().y, (dz / dist) * speed);
+        final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
+        mannequin.setYRot(yaw);
+        mannequin.setYBodyRot(yaw);
+        mannequin.setYHeadRot(yaw);
 
+        // Count down the walk budget and apply a little exhaustion for the effort.
         state.walkStepsRemaining--;
-        NpcData.addExhaustion(mannequin, 0.02F);
+        NpcData.addExhaustion(mannequin, 0.005F);
         if (state.walkStepsRemaining <= 0) {
             state.walkTarget = null;
+            mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
         }
     }
 
