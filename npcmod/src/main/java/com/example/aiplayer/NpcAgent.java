@@ -60,7 +60,9 @@ public final class NpcAgent {
         final JsonArray toolSpecs = tools.specs();
 
         int step = 0;
-        final int maxSteps = 4;
+        // Bounded runaway guard: the NPC can chain up to 24 tool-steps in one turn (enough to carry
+        // out a multi-step plan like "mine until stone" or "eat 3 fish"), but never loop forever.
+        final int maxSteps = 24;
         while (step < maxSteps) {
             step++;
 
@@ -205,6 +207,22 @@ public final class NpcAgent {
         sb.append("- When hungry, EAT food you already have (use the eat tool) instead of asking others for it.\n");
         sb.append("- Prefer concrete actions (mine, gather, build, eat, talk) over idle 'hello' messages.\n");
         sb.append("- When a player talks to you, respond meaningfully to what they actually said.\n\n");
+
+        // Active plan (if any), so the NPC keeps working through it across turns.
+        final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+        if (plan != null && plan.status.equals(NpcPlan.STATUS_ACTIVE)) {
+            sb.append("You have an ACTIVE PLAN you are working through:\n");
+            sb.append("Goal: ").append(plan.goal).append("\n");
+            if (!plan.prediction.isEmpty()) {
+                sb.append("Your prediction: ").append(plan.prediction).append("\n");
+            }
+            sb.append("Progress: ").append(plan.progressLine()).append("\n");
+            sb.append("Current step: ").append(plan.currentStepDescription()).append("\n");
+            sb.append("Keep working through this plan step by step. After carrying out the current step, ");
+            sb.append("check it against your prediction: if reality matches, use advance_plan to move on; ");
+            sb.append("if reality diverged (e.g. you expected dirt but hit stone, or you predicted more food than you have), ");
+            sb.append("use cancel_plan and set_plan to replan. Do NOT restart the plan from the beginning each turn.\n\n");
+        }
 
         if (!memories.isEmpty()) {
             sb.append("Your memories (durable facts you carry across sessions):\n");

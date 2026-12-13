@@ -1,6 +1,7 @@
 package com.example.aiplayer;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.util.ArrayList;
@@ -63,6 +64,10 @@ public final class NpcToolRegistry {
         tools.add(new MineBlockTool());
         tools.add(new PlaceBlockTool());
         tools.add(new EatTool());
+        tools.add(new SetPlanTool());
+        tools.add(new GetPlanTool());
+        tools.add(new AdvancePlanTool());
+        tools.add(new CancelPlanTool());
         tools.add(new RunCommandTool());
     }
 
@@ -741,6 +746,198 @@ public final class NpcToolRegistry {
         /** Returns true if the stack is an edible food item. */
         private boolean isFood(final net.minecraft.world.item.ItemStack stack) {
             return stack.get(net.minecraft.core.component.DataComponents.FOOD) != null;
+        }
+    }
+
+    /**
+     * set_plan — create (or replace) the NPC's current plan: a goal, an ordered list of steps, and
+     * an optional prediction of what the steps should produce. Plans persist across autonomous
+     * turns, so a long job can continue over multiple turns.
+     */
+    private final class SetPlanTool implements Tool {
+        @Override
+        public String name() {
+            return "set_plan";
+        }
+
+        @Override
+        public String description() {
+            return "Create a plan to work through over one or more turns. Give a short goal, an ordered "
+                + "list of concrete steps, and (optionally) a prediction of what the steps should produce "
+                + "(e.g. 'each mine breaks dirt; stop when a block below is stone'). This REPLACES any "
+                + "existing plan. Use advance_plan to step through it.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject goal = new JsonObject();
+            goal.addProperty("type", "string");
+            goal.addProperty("description", "The goal in one or two sentences.");
+            properties.add("goal", goal);
+            final JsonObject steps = new JsonObject();
+            steps.addProperty("type", "array");
+            final JsonObject stepItems = new JsonObject();
+            stepItems.addProperty("type", "string");
+            steps.add("items", stepItems);
+            steps.addProperty("description", "Ordered list of concrete steps to carry out the goal.");
+            properties.add("steps", steps);
+            final JsonObject prediction = new JsonObject();
+            prediction.addProperty("type", "string");
+            prediction.addProperty("description", "Optional: what you predict the steps will produce, so progress can be checked against reality.");
+            properties.add("prediction", prediction);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("goal");
+            required.add("steps");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String goal = arguments.has("goal") ? arguments.get("goal").getAsString().trim() : "";
+            if (goal.isEmpty()) {
+                return "Error: 'goal' is required.";
+            }
+            final List<String> steps = new ArrayList<>();
+            if (arguments.has("steps") && arguments.get("steps").isJsonArray()) {
+                for (final JsonElement element : arguments.getAsJsonArray("steps")) {
+                    final String step = element.getAsString().trim();
+                    if (!step.isEmpty()) {
+                        steps.add(step);
+                    }
+                }
+            }
+            if (steps.isEmpty()) {
+                return "Error: 'steps' must be a non-empty array of steps.";
+            }
+            final String prediction = arguments.has("prediction") ? arguments.get("prediction").getAsString().trim() : "";
+
+            final NpcPlan plan = new NpcPlan(goal, steps, prediction);
+            NpcPlan.save(server, npc.getUUID(), plan);
+            return "Plan set: \"" + goal + "\" (" + steps.size() + " steps). Prediction: "
+                + (prediction.isEmpty() ? "(none)" : prediction) + ". Use advance_plan to work through it.";
+        }
+    }
+
+    /** get_plan — show the NPC's current plan and progress. */
+    private final class GetPlanTool implements Tool {
+        @Override
+        public String name() {
+            return "get_plan";
+        }
+
+        @Override
+        public String description() {
+            return "Show your current plan: the goal, all steps, which step you are on, and your prediction.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+            if (plan == null) {
+                return "You have no active plan. Use set_plan to create one.";
+            }
+            final StringBuilder sb = new StringBuilder();
+            sb.append("Plan (").append(plan.status).append("): ").append(plan.goal).append("\n");
+            sb.append("Prediction: ").append(plan.prediction.isEmpty() ? "(none)" : plan.prediction).append("\n");
+            sb.append("Progress: ").append(plan.progressLine()).append("\n");
+            sb.append("Steps:\n");
+            for (int i = 0; i < plan.steps.size(); i++) {
+                final String marker = i < plan.currentStep ? "[done] " : (i == plan.currentStep ? "[now]  " : "[     ] ");
+                sb.append("  ").append(marker).append(plan.steps.get(i)).append("\n");
+            }
+            return sb.toString();
+        }
+    }
+
+    /**
+     * advance_plan — mark the current step done and move to the next. The agent calls this after it
+     * has carried out the current step (and checked it against its prediction). When the last step
+     * is done the plan is marked completed.
+     */
+    private final class AdvancePlanTool implements Tool {
+        @Override
+        public String name() {
+            return "advance_plan";
+        }
+
+        @Override
+        public String description() {
+            return "Mark your current plan step as done and move to the next one. Call this AFTER you "
+                + "have carried out the current step and checked it against your prediction. Returns the "
+                + "next step, or tells you the plan is complete.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+            if (plan == null) {
+                return "You have no active plan. Use set_plan to create one.";
+            }
+            if (!plan.status.equals(NpcPlan.STATUS_ACTIVE)) {
+                return "Your plan is " + plan.status + ", not active. Use set_plan to start a new one.";
+            }
+            final String completedStep = plan.currentStepDescription();
+            final String next = plan.advance();
+            NpcPlan.save(server, npc.getUUID(), plan);
+            if (next == null) {
+                return "Completed the final step (\"" + completedStep + "\"). Plan \"" + plan.goal + "\" is complete.";
+            }
+            return "Completed step \"" + completedStep + "\". Next step: " + next + " (" + plan.progressLine() + ").";
+        }
+    }
+
+    /** cancel_plan — abandon the current plan (e.g. when reality stopped matching the prediction). */
+    private final class CancelPlanTool implements Tool {
+        @Override
+        public String name() {
+            return "cancel_plan";
+        }
+
+        @Override
+        public String description() {
+            return "Cancel your current plan (e.g. because reality stopped matching your prediction, or "
+                + "the goal is no longer worth pursuing). Use set_plan to start a new one afterwards.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+            if (plan == null) {
+                return "You have no active plan to cancel.";
+            }
+            final String goal = plan.goal;
+            NpcPlan.delete(server, npc.getUUID());
+            return "Cancelled plan \"" + goal + "\". Use set_plan to start a new one.";
         }
     }
 

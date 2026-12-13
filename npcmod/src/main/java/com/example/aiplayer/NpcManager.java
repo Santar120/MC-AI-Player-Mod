@@ -650,9 +650,23 @@ public final class NpcManager {
         // state and recent chat so it acts on real circumstances instead of repeating itself.
         final int hunger = NpcData.getHunger(npc);
         final StringBuilder prompt = new StringBuilder();
-        prompt.append("Time passes in the world. Consider your current state and recent events, then take ");
-        prompt.append("one concrete action (move, mine/gather, build, eat, or talk). ");
-        prompt.append("Do NOT repeat something you already did or said recently — check your session history. ");
+
+        // If the NPC has an active plan, steer it to keep working through that plan (continuing from
+        // where it left off) rather than starting something new each turn.
+        final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+        if (plan != null && plan.status.equals(NpcPlan.STATUS_ACTIVE)) {
+            prompt.append("Continue your active plan: \"").append(plan.goal).append("\". ");
+            prompt.append("You are on ").append(plan.progressLine()).append(". ");
+            prompt.append("Carry out the current step now, then check it against your prediction: ");
+            prompt.append("if reality matches, use advance_plan; if it diverged, use cancel_plan and set_plan to replan. ");
+            prompt.append("Do NOT restart the plan from the beginning. ");
+        } else {
+            prompt.append("Time passes in the world. Consider your current state and recent events, then take ");
+            prompt.append("one concrete action (move, mine/gather, build, eat, or talk). ");
+            prompt.append("Do NOT repeat something you already did or said recently — check your session history. ");
+            prompt.append("If you have a multi-step job ahead (e.g. mine a patch, gather materials, eat up to full), ");
+            prompt.append("use set_plan to plan it out, then work through it with advance_plan across turns. ");
+        }
         if (hunger <= 6) {
             prompt.append("You are hungry (").append(hunger).append("/20) — prioritize eating. ");
         }
