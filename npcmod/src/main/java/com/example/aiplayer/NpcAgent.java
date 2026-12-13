@@ -196,7 +196,23 @@ public final class NpcAgent {
         if (hunger <= 6) {
             sb.append(" You are HUNGRY — use the eat tool to eat food from your inventory right away.");
         }
-        sb.append("\n\n");
+        sb.append("\n");
+
+        // Nearby-player awareness, injected directly so the NPC knows when someone is right next to it
+        // without having to call look_around/perceive first.
+        final java.util.List<String> nearbyPlayers = new java.util.ArrayList<>();
+        for (final net.minecraft.server.level.ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player.distanceTo(npc) < 16) {
+                nearbyPlayers.add(player.getGameProfile().name());
+            }
+        }
+        if (!nearbyPlayers.isEmpty()) {
+            sb.append("Players near you right now: ").append(String.join(", ", nearbyPlayers))
+                .append(". They are close enough to talk to — acknowledge them and respond to what they say.\n");
+        } else {
+            sb.append("No players are near you right now.\n");
+        }
+        sb.append("\n");
 
         // Behavioral guidance to prevent the runaway-loop / command-abuse issues.
         sb.append("Important rules:\n");
