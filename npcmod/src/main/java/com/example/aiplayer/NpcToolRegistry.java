@@ -84,6 +84,7 @@ public final class NpcToolRegistry {
         tools.add(new FishingTool());
         tools.add(new SetGoalTool());
         tools.add(new TradeTool());
+        tools.add(new RepairTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -759,6 +760,16 @@ public final class NpcToolRegistry {
             // becomes its home (so it can always find its way back to what it's building).
             if (NpcData.getHome(npc) == null) {
                 NpcData.setHome(npc, target);
+            }
+
+            // Record this block in the NPC's blueprint, so it remembers what its structure is supposed
+            // to look like and can repair it later (e.g. after a creeper blows a hole in a wall).
+            final net.minecraft.server.MinecraftServer blueprintServer = npc.level().getServer();
+            if (blueprintServer != null) {
+                final NpcBlueprint blueprint = NpcBlueprint.load(blueprintServer, npc.getUUID());
+                final net.minecraft.resources.Identifier placedId = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block);
+                blueprint.setBlock(target, placedId != null ? placedId.toString() : blockArg);
+                NpcBlueprint.save(blueprintServer, npc.getUUID(), blueprint);
             }
 
             if (npc.level().getServer() != null) {
@@ -3015,6 +3026,142 @@ public final class NpcToolRegistry {
                 stack.shrink(take);
                 remaining -= take;
                 NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+            }
+        }
+    }
+
+    /**
+     * repair — let the NPC repair its home (or any structure it built) using its blueprint. It
+     * compares the blueprint to the world, finds blocks that are missing or wrong (e.g. a hole a
+     * creeper blew in a wall), and places the correct block back — gathering the material from its
+     * inventory if it has it, or reporting what it needs if it doesn't. This is how the NPC keeps
+     * its home intact.
+     */
+    private final class RepairTool implements Tool {
+        /** How far (in blocks) from the NPC to scan for blueprint blocks to repair. */
+        private static final int REPAIR_RADIUS = 32;
+        /** Safety cap on how many blocks one repair call will fix. */
+        private static final int MAX_REPAIR = 64;
+
+        @Override
+        public String name() {
+            return "repair";
+        }
+
+        @Override
+        public String description() {
+            return "Repair your home (or any structure you built) using your blueprint. Compares the "
+                + "blueprint to the world, finds blocks that are missing or wrong (like a hole a creeper "
+                + "blew in a wall), and places the correct block back. Uses material from your inventory "
+                + "if you have it, or tells you what you need to gather.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final net.minecraft.server.MinecraftServer server = npc.level().getServer();
+            if (server == null) {
+                return "Error: repair is only available on a server.";
+            }
+            final NpcBlueprint blueprint = NpcBlueprint.load(server, npc.getUUID());
+            if (blueprint.isEmpty()) {
+                return "You don't have a blueprint yet — build something first (use place_block) and it "
+                    + "will be recorded so you can repair it later.";
+            }
+
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            int repaired = 0;
+            int missingMaterial = 0;
+            final java.util.Set<String> neededMaterials = new java.util.LinkedHashSet<>();
+
+            // Compare the blueprint to the world: find blocks that are missing or wrong.
+            for (final java.util.Map.Entry<net.minecraft.core.BlockPos, String> entry : blueprint.entries()) {
+                if (repaired >= MAX_REPAIR) {
+                    break;
+                }
+                final net.minecraft.core.BlockPos pos = entry.getKey();
+                // Only repair blocks near the NPC (so it doesn't teleport-fix a distant structure).
+                if (pos.distManhattan(origin) > REPAIR_RADIUS) {
+                    continue;
+                }
+                final String expectedId = entry.getValue();
+                final net.minecraft.world.level.block.Block expectedBlock = NpcBlueprint.resolveBlock(expectedId);
+                if (expectedBlock == null) {
+                    continue; // Unknown block; skip.
+                }
+                final net.minecraft.world.level.block.state.BlockState currentState = level.getBlockState(pos);
+                // If the block is already correct, nothing to do.
+                if (currentState.is(expectedBlock)) {
+                    continue;
+                }
+                // The block is missing or wrong: try to repair it.
+                if (hasMaterial(expectedBlock)) {
+                    consumeMaterial(expectedBlock);
+                    level.setBlock(pos, expectedBlock.defaultBlockState(), 3);
+                    repaired++;
+                } else {
+                    missingMaterial++;
+                    neededMaterials.add(expectedId);
+                }
+            }
+
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+
+            final StringBuilder report = new StringBuilder();
+            if (repaired > 0) {
+                report.append("Repaired ").append(repaired).append(" block(s) of your structure.");
+            }
+            if (missingMaterial > 0) {
+                if (repaired > 0) {
+                    report.append(" ");
+                }
+                report.append("But ").append(missingMaterial).append(" more block(s) need material you don't have: ")
+                    .append(String.join(", ", neededMaterials)).append(". Gather those and repair again.");
+            }
+            if (repaired == 0 && missingMaterial == 0) {
+                report.append("Your structure matches the blueprint — nothing to repair.");
+            }
+            return report.toString();
+        }
+
+        /** Returns true if the NPC's inventory has at least one of the given block (as an item). */
+        private boolean hasMaterial(final net.minecraft.world.level.block.Block block) {
+            final net.minecraft.world.item.Item item = block.asItem();
+            if (item == null) {
+                return false;
+            }
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && stack.getItem() == item) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Consumes one of the given block (as an item) from the NPC's inventory. */
+        private void consumeMaterial(final net.minecraft.world.level.block.Block block) {
+            final net.minecraft.world.item.Item item = block.asItem();
+            if (item == null) {
+                return;
+            }
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && stack.getItem() == item) {
+                    stack.shrink(1);
+                    NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+                    return;
+                }
             }
         }
     }

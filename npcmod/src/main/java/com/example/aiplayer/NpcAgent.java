@@ -310,6 +310,16 @@ public final class NpcAgent {
             sb.append(". You can return home to rest and be safe.\n");
         }
 
+        // Blueprint damage awareness: if the NPC has a blueprint of what it built, tell it how many
+        // blocks are currently missing or wrong (e.g. a hole a creeper blew in a wall), so it can
+        // autonomously decide to repair with the repair tool.
+        final int damagedBlocks = countBlueprintDamage();
+        if (damagedBlocks > 0) {
+            sb.append("WARNING: ").append(damagedBlocks).append(" block(s) of your structure are missing or damaged ")
+                .append("(your blueprint doesn't match the world — maybe a creeper blew a hole). Use the repair tool ")
+                .append("to fix them, gathering any material you're missing.\n");
+        }
+
         // Time-of-day awareness, so the NPC knows whether it is day or night (e.g. to shelter at night).
         sb.append(describeTimeOfDay()).append("\n");
 
@@ -377,6 +387,33 @@ public final class NpcAgent {
         final String phase = isDay ? "daytime" : "nighttime";
         return String.format("It is currently %s (about %02d:%02d in the day/night cycle).%s",
             phase, hour, minute, isDay ? "" : " Mobs spawn at night — consider sheltering or being careful.");
+    }
+
+    /**
+     * Counts how many blocks in the NPC's blueprint are currently missing or wrong in the world
+     * (e.g. a hole a creeper blew in a wall). Used to surface home damage in the prompt so the NPC
+     * can autonomously decide to repair. Returns 0 if there's no blueprint.
+     */
+    private int countBlueprintDamage() {
+        final net.minecraft.server.MinecraftServer srv = npc.level().getServer();
+        if (srv == null) {
+            return 0;
+        }
+        final NpcBlueprint blueprint = NpcBlueprint.load(srv, npc.getUUID());
+        if (blueprint.isEmpty()) {
+            return 0;
+        }
+        int damaged = 0;
+        for (final java.util.Map.Entry<net.minecraft.core.BlockPos, String> entry : blueprint.entries()) {
+            final net.minecraft.world.level.block.Block expectedBlock = NpcBlueprint.resolveBlock(entry.getValue());
+            if (expectedBlock == null) {
+                continue;
+            }
+            if (!npc.level().getBlockState(entry.getKey()).is(expectedBlock)) {
+                damaged++;
+            }
+        }
+        return damaged;
     }
 
     /**
