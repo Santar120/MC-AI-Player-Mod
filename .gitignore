@@ -1,0 +1,28 @@
+# Gradle / Forge build artifacts
+.gradle/
+build/
+bin/
+run/
+runClient.launch
+runServer.launch
+runTestClient.launch
+runTestServer.launch
+
+# Decompiled / reference sources and archives (large, regenerable)
+mcsrc/
+forgsrc/
+mdk/
+forge-src/
+*.zip
+
+# Downloaded reference mod jars
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# OS
+.DS_Store

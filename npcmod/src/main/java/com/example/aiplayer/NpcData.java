@@ -1,0 +1,104 @@
+package com.example.aiplayer;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.world.entity.decoration.Mannequin;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.CustomData;
+
+/**
+ * Reads/writes the persistent player-like state of an NPC (hunger, spawn point, inventory)
+ * using the entity's CUSTOM_DATA component, which Minecraft saves/loads automatically.
+ */
+public final class NpcData {
+    private static final String TAG_HUNGER = "NpcHunger";
+    private static final String TAG_SPAWN_X = "NpcSpawnX";
+    private static final String TAG_SPAWN_Y = "NpcSpawnY";
+    private static final String TAG_SPAWN_Z = "NpcSpawnZ";
+    private static final String TAG_INVENTORY = "NpcInventory";
+
+    /** Survival-style inventory size (36 slots, like a player). */
+    public static final int INVENTORY_SIZE = 36;
+
+    private NpcData() {}
+
+    /** Returns the NPC's CUSTOM_DATA tag, or an empty tag if none is set. */
+    public static CompoundTag getTag(final Mannequin npc) {
+        final CustomData customData = npc.get(DataComponents.CUSTOM_DATA);
+        return customData != null ? customData.copyTag() : new CompoundTag();
+    }
+
+    /** Writes the given tag back onto the NPC's CUSTOM_DATA component. */
+    public static void setTag(final Mannequin npc, final CompoundTag tag) {
+        npc.setComponent(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+    }
+
+    // ---- Hunger ----
+
+    public static int getHunger(final Mannequin npc) {
+        return getTag(npc).getIntOr(TAG_HUNGER, 20);
+    }
+
+    public static void setHunger(final Mannequin npc, final int hunger) {
+        final CompoundTag tag = getTag(npc);
+        tag.putInt(TAG_HUNGER, Math.max(0, Math.min(20, hunger)));
+        setTag(npc, tag);
+    }
+
+    // ---- Spawn point ----
+
+    public static BlockPos getSpawnPoint(final Mannequin npc) {
+        final CompoundTag tag = getTag(npc);
+        if (tag.contains(TAG_SPAWN_X)) {
+            return new BlockPos(tag.getIntOr(TAG_SPAWN_X, 0), tag.getIntOr(TAG_SPAWN_Y, 0), tag.getIntOr(TAG_SPAWN_Z, 0));
+        }
+        return null;
+    }
+
+    public static void setSpawnPoint(final Mannequin npc, final BlockPos pos) {
+        final CompoundTag tag = getTag(npc);
+        tag.putInt(TAG_SPAWN_X, pos.getX());
+        tag.putInt(TAG_SPAWN_Y, pos.getY());
+        tag.putInt(TAG_SPAWN_Z, pos.getZ());
+        setTag(npc, tag);
+    }
+
+    // ---- Inventory ----
+
+    /** Returns the item in the given inventory slot, or ItemStack.EMPTY. */
+    public static ItemStack getItem(final Mannequin npc, final int slot) {
+        final ListTag items = getTag(npc).getListOrEmpty(TAG_INVENTORY);
+        for (final Tag itemTag : items) {
+            if (itemTag instanceof CompoundTag compound && compound.getIntOr("Slot", -1) == slot) {
+                return compound.read("Item", ItemStack.CODEC).orElse(ItemStack.EMPTY);
+            }
+        }
+        return ItemStack.EMPTY;
+    }
+
+    /** Sets the item in the given inventory slot. */
+    public static void setItem(final Mannequin npc, final int slot, final ItemStack stack) {
+        final CompoundTag tag = getTag(npc);
+        ListTag items = tag.getListOrEmpty(TAG_INVENTORY);
+
+        // Remove any existing entry for this slot.
+        for (int i = items.size() - 1; i >= 0; i--) {
+            if (items.get(i) instanceof CompoundTag compound && compound.getIntOr("Slot", -1) == slot) {
+                items.remove(i);
+            }
+        }
+
+        if (!stack.isEmpty()) {
+            final CompoundTag itemTag = new CompoundTag();
+            itemTag.putInt("Slot", slot);
+            itemTag.store("Item", ItemStack.CODEC, stack);
+            items.add(itemTag);
+        }
+
+        tag.put(TAG_INVENTORY, items);
+        setTag(npc, tag);
+    }
+}
