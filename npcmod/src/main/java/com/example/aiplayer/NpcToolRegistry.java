@@ -65,7 +65,10 @@ public final class NpcToolRegistry {
         tools.add(new PlaceBlockTool());
         tools.add(new EatTool());
         tools.add(new MoveTool());
+        tools.add(new JumpTool());
         tools.add(new GatherTool());
+        tools.add(new AttackTool());
+        tools.add(new CraftTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -897,6 +900,365 @@ public final class NpcToolRegistry {
                 ? " There is solid ground beneath you (" + below.getBlock().getName().getString() + ")."
                 : " WARNING: there is no solid ground beneath you — you may be on a ledge or falling.");
             return sb.toString();
+        }
+    }
+
+    /**
+     * jump — make the NPC hop, so it can clear 1-block ledges, get onto slabs/stairs, and climb out
+     * of small holes. Without this the NPC could walk but got stuck at the base of any step up.
+     */
+    private final class JumpTool implements Tool {
+        @Override
+        public String name() {
+            return "jump";
+        }
+
+        @Override
+        public String description() {
+            return "Jump (hop) in place or forward, to clear a 1-block ledge, get onto a slab or stairs, "
+                + "or climb out of a small hole. Use this when there's a step up you can't walk onto.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            if (!npc.onGround()) {
+                return "You are already in the air — you can't jump again until you land.";
+            }
+            // Give an upward impulse (vanilla jump power) plus a little forward momentum so it hops
+            // over the ledge rather than straight up.
+            final float jumpPower = 0.42F; // a bit above vanilla's ~0.42 for a reliable 1-block hop
+            final net.minecraft.world.phys.Vec3 movement = npc.getDeltaMovement();
+            final net.minecraft.core.Direction facing = npc.getDirection();
+            npc.setDeltaMovement(
+                movement.x + facing.getStepX() * 0.2,
+                Math.max(jumpPower, movement.y),
+                movement.z + facing.getStepZ() * 0.2
+            );
+            NpcData.addExhaustion(npc, 0.05F); // jumping costs exhaustion (vanilla: 0.05)
+            return "Jumped. You should clear a 1-block step in the direction you're facing (" + facing.getName() + ").";
+        }
+    }
+
+    /**
+     * attack — let the NPC fight back (self-defense). It finds the nearest hostile mob within reach
+     * (or a named target) and hits it with its equipped weapon (or bare hands). Without this the NPC
+     * had no way to defend itself against zombies, skeletons, creepers, etc.
+     */
+    private final class AttackTool implements Tool {
+        /** How far (in blocks) the NPC can reach to attack. */
+        private static final double REACH = 4.0;
+        /** Base damage when attacking bare-handed. */
+        private static final float BARE_HAND_DAMAGE = 2.0F;
+
+        @Override
+        public String name() {
+            return "attack";
+        }
+
+        @Override
+        public String description() {
+            return "Attack a target to defend yourself. By default it hits the nearest hostile mob "
+                + "within reach using your equipped weapon (or bare hands). You can also name a specific "
+                + "entity to attack. Use this when a zombie, skeleton, creeper, etc. is threatening you.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject target = new JsonObject();
+            target.addProperty("type", "string");
+            target.addProperty("description", "Optional: the name of a specific entity to attack. Omit to attack the nearest hostile mob.");
+            properties.add("target", target);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String targetName = arguments.has("target") ? arguments.get("target").getAsString().trim() : "";
+            final net.minecraft.world.entity.Entity target = findAttackTarget(targetName);
+            if (target == null) {
+                return targetName.isEmpty()
+                    ? "There are no hostile mobs within reach to attack."
+                    : "I couldn't find a target named '" + targetName + "' within reach.";
+            }
+
+            // Determine damage from the equipped weapon (or bare hands).
+            final net.minecraft.world.item.ItemStack weapon = npc.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND);
+            float damage = BARE_HAND_DAMAGE;
+            final String weaponName;
+            if (!weapon.isEmpty()) {
+                // Sum the weapon's attack-damage attribute modifiers on top of the base.
+                final net.minecraft.world.item.component.ItemAttributeModifiers modifiers =
+                    weapon.getOrDefault(net.minecraft.core.component.DataComponents.ATTRIBUTE_MODIFIERS,
+                        net.minecraft.world.item.component.ItemAttributeModifiers.EMPTY);
+                damage = (float) modifiers.compute(
+                    net.minecraft.world.entity.ai.attributes.Attributes.ATTACK_DAMAGE, 1.0, net.minecraft.world.entity.EquipmentSlot.MAINHAND);
+                weaponName = weapon.getDisplayName().getString();
+            } else {
+                weaponName = "bare hands";
+            }
+
+            // Face the target, then hit it.
+            npc.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
+                target.position().add(0, target.getBbHeight() / 2.0, 0));
+            final net.minecraft.world.damagesource.DamageSource damageSource = npc.damageSources().mobAttack(npc);
+            final boolean hit = target.hurtOrSimulate(damageSource, damage);
+            if (!hit) {
+                return "I attacked the " + target.getName().getString() + " but it didn't take damage (maybe it's invulnerable or out of range).";
+            }
+
+            // Knockback away from the NPC.
+            if (target instanceof net.minecraft.world.entity.LivingEntity livingTarget) {
+                livingTarget.knockback(0.4, npc.getX() - target.getX(), npc.getZ() - target.getZ(), damageSource, damage, false);
+            }
+            NpcData.addExhaustion(npc, 0.1F); // attacking costs exhaustion (vanilla: 0.1)
+
+            final String targetName2 = target.getName().getString();
+            if (target instanceof net.minecraft.world.entity.LivingEntity livingTarget2 && livingTarget2.isDeadOrDying()) {
+                return "Attacked the " + targetName2 + " with " + weaponName + " for " + damage + " damage — it looks like that finished it off!";
+            }
+            final float remainingHealth = target instanceof net.minecraft.world.entity.LivingEntity livingTarget3 ? livingTarget3.getHealth() : 0.0F;
+            return "Attacked the " + targetName2 + " with " + weaponName + " for " + damage + " damage. It has "
+                + String.format("%.1f", remainingHealth) + " health left.";
+        }
+
+        /** Finds the attack target: a named entity within reach, else the nearest hostile mob within reach. */
+        private net.minecraft.world.entity.Entity findAttackTarget(final String targetName) {
+            final net.minecraft.world.entity.Entity self = npc;
+            final net.minecraft.world.phys.AABB area = self.getBoundingBox().inflate(REACH, REACH, REACH);
+            net.minecraft.world.entity.Entity best = null;
+            double bestDistSq = Double.MAX_VALUE;
+            for (final net.minecraft.world.entity.Entity entity : self.level().getEntities(self, area, e -> !e.isRemoved() && e.isAlive() && e instanceof net.minecraft.world.entity.LivingEntity)) {
+                if (entity == self) {
+                    continue;
+                }
+                if (!targetName.isEmpty()) {
+                    // Match by name (case-insensitive).
+                    if (entity.getName().getString().toLowerCase().contains(targetName.toLowerCase())) {
+                        return entity;
+                    }
+                } else {
+                    // Nearest hostile mob (Monster).
+                    if (entity instanceof net.minecraft.world.entity.monster.Monster) {
+                        final double distSq = entity.distanceToSqr(self);
+                        if (distSq < bestDistSq) {
+                            bestDistSq = distSq;
+                            best = entity;
+                        }
+                    }
+                }
+            }
+            return best;
+        }
+    }
+
+    /**
+     * craft — turn gathered resources into items using the vanilla crafting recipes (e.g. logs into
+     * planks, planks into sticks, stone into tools). The NPC describes what it wants to make, and the
+     * tool finds a matching recipe, consumes the ingredients from its inventory, and adds the result.
+     *
+     * <p>Implementation: for each crafting recipe, we build candidate grids from the items the NPC
+     * actually has (single-item grids and simple two-item arrangements), test them with the recipe's
+     * own {@code matches()}, and if one produces the desired result we consume the ingredients and add
+     * the result. This avoids needing to know each recipe's exact ingredient layout.</p>
+     */
+    private final class CraftTool implements Tool {
+        @Override
+        public String name() {
+            return "craft";
+        }
+
+        @Override
+        public String description() {
+            return "Craft an item from resources you have, using vanilla recipes. Describe what you want "
+                + "to make (e.g. 'oak_planks' from logs, 'stick' from planks, 'wooden_pickaxe'). The tool "
+                + "finds a matching recipe, consumes the ingredients from your inventory, and gives you "
+                + "the result. Works like a crafting grid (2x2 or 3x3).";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject item = new JsonObject();
+            item.addProperty("type", "string");
+            item.addProperty("description", "What you want to craft (e.g. 'oak_planks', 'stick', 'wooden_pickaxe').");
+            properties.add("item", item);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("item");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String wanted = arguments.has("item") ? arguments.get("item").getAsString().trim().toLowerCase() : "";
+            if (wanted.isEmpty()) {
+                return "Error: 'item' is required (what do you want to craft?).";
+            }
+
+            // Resolve the desired result item.
+            final net.minecraft.resources.Identifier resultId = net.minecraft.resources.Identifier.tryParse("minecraft:" + wanted);
+            if (resultId == null) {
+                return "Error: I don't recognize the item '" + wanted + "'.";
+            }
+            final net.minecraft.world.item.Item resultItem = net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(resultId);
+            if (resultItem == null) {
+                return "Error: couldn't find an item named '" + wanted + "'.";
+            }
+
+            final net.minecraft.server.MinecraftServer server = npc.level().getServer();
+            if (server == null) {
+                return "Error: crafting is only available on a server.";
+            }
+            final net.minecraft.world.item.crafting.RecipeManager recipes = server.getRecipeManager();
+
+            // The distinct items the NPC has (one representative stack each).
+            final java.util.List<net.minecraft.world.item.Item> inventoryItems = new java.util.ArrayList<>();
+            final java.util.Set<net.minecraft.world.item.Item> seen = new java.util.HashSet<>();
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && seen.add(stack.getItem())) {
+                    inventoryItems.add(stack.getItem());
+                }
+            }
+
+            // Try every crafting recipe at both grid sizes; build candidate grids from the NPC's items.
+            for (final int gridSize : new int[] {2, 3}) {
+                for (final net.minecraft.world.item.crafting.RecipeHolder<?> holder : recipes.getRecipes()) {
+                    if (!(holder.value() instanceof net.minecraft.world.item.crafting.CraftingRecipe recipe)) {
+                        continue;
+                    }
+                    final java.util.List<net.minecraft.world.item.ItemStack> grid =
+                        findMatchingGrid(recipe, inventoryItems, gridSize, resultItem);
+                    if (grid != null) {
+                        consumeGridItems(recipe, grid, inventoryItems);
+                        final net.minecraft.world.item.ItemStack result = recipe.assemble(
+                            net.minecraft.world.item.crafting.CraftingInput.of(gridSize, gridSize, grid));
+                        NpcData.addItem(npc, result);
+                        if (npc.level().getServer() != null) {
+                            NpcFileStorage.save(npc.level().getServer(), npc);
+                        }
+                        return "Crafted " + result.getCount() + "x " + result.getDisplayName().getString() + ".";
+                    }
+                }
+            }
+
+            return "I couldn't craft '" + wanted + "' — either there's no recipe for it, or I don't have the "
+                + "right ingredients in my inventory. Check what you have with perceive.";
+        }
+
+        /**
+         * Builds candidate grids from the NPC's items and returns the first grid for which the recipe
+         * matches and produces the desired result. Candidates: single-item grids (each item filling the
+         * grid, for recipes like logs->planks) and two-item arrangements (for sticks, tools, etc.).
+         * Returns null if no arrangement works.
+         */
+        private java.util.List<net.minecraft.world.item.ItemStack> findMatchingGrid(
+            final net.minecraft.world.item.crafting.CraftingRecipe recipe,
+            final java.util.List<net.minecraft.world.item.Item> inventoryItems,
+            final int gridSize,
+            final net.minecraft.world.item.Item resultItem) {
+            final int cellCount = gridSize * gridSize;
+            final java.util.List<java.util.List<net.minecraft.world.item.ItemStack>> candidates = new java.util.ArrayList<>();
+
+            // Single-item grids: fill the whole grid with one item type.
+            for (final net.minecraft.world.item.Item item : inventoryItems) {
+                final java.util.List<net.minecraft.world.item.ItemStack> grid = new java.util.ArrayList<>();
+                for (int i = 0; i < cellCount; i++) {
+                    grid.add(new net.minecraft.world.item.ItemStack(item));
+                }
+                candidates.add(grid);
+            }
+
+            // Two-item arrangements: A above B (vertical) and A then B (horizontal), rest empty.
+            for (int a = 0; a < inventoryItems.size(); a++) {
+                for (int b = a + 1; b < inventoryItems.size(); b++) {
+                    final net.minecraft.world.item.Item itemA = inventoryItems.get(a);
+                    final net.minecraft.world.item.Item itemB = inventoryItems.get(b);
+
+                    final java.util.List<net.minecraft.world.item.ItemStack> gridV = emptyGrid(cellCount);
+                    if (cellCount >= 2) {
+                        gridV.set(0, new net.minecraft.world.item.ItemStack(itemA));
+                        gridV.set(gridSize, new net.minecraft.world.item.ItemStack(itemB));
+                    }
+                    candidates.add(gridV);
+
+                    final java.util.List<net.minecraft.world.item.ItemStack> gridH = emptyGrid(cellCount);
+                    if (cellCount >= 2) {
+                        gridH.set(0, new net.minecraft.world.item.ItemStack(itemA));
+                        gridH.set(1, new net.minecraft.world.item.ItemStack(itemB));
+                    }
+                    candidates.add(gridH);
+                }
+            }
+
+            for (final java.util.List<net.minecraft.world.item.ItemStack> grid : candidates) {
+                try {
+                    final net.minecraft.world.item.crafting.CraftingInput input =
+                        net.minecraft.world.item.crafting.CraftingInput.of(gridSize, gridSize, grid);
+                    if (recipe.matches(input, npc.level())) {
+                        final net.minecraft.world.item.ItemStack result = recipe.assemble(input);
+                        if (!result.isEmpty() && result.is(resultItem)) {
+                            return grid;
+                        }
+                    }
+                } catch (final RuntimeException ignored) {
+                    // Some recipes throw on odd inputs; treat as no match.
+                }
+            }
+            return null;
+        }
+
+        /** Creates an empty grid (all air) of the given cell count. */
+        private java.util.List<net.minecraft.world.item.ItemStack> emptyGrid(final int cellCount) {
+            final java.util.List<net.minecraft.world.item.ItemStack> grid = new java.util.ArrayList<>();
+            for (int i = 0; i < cellCount; i++) {
+                grid.add(net.minecraft.world.item.ItemStack.EMPTY);
+            }
+            return grid;
+        }
+
+        /**
+         * Consumes the ingredients used by a successful craft: for each non-empty cell in the matched
+         * grid, remove one of that item from the NPC's inventory.
+         */
+        private void consumeGridItems(
+            final net.minecraft.world.item.crafting.CraftingRecipe recipe,
+            final java.util.List<net.minecraft.world.item.ItemStack> grid,
+            final java.util.List<net.minecraft.world.item.Item> inventoryItems) {
+            for (final net.minecraft.world.item.ItemStack cell : grid) {
+                if (!cell.isEmpty()) {
+                    consumeOne(cell.getItem());
+                }
+            }
+        }
+
+        /** Removes one item of the given type from the NPC's inventory, if present. */
+        private void consumeOne(final net.minecraft.world.item.Item item) {
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && stack.getItem() == item) {
+                    stack.shrink(1);
+                    NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+                    return;
+                }
+            }
         }
     }
 
