@@ -425,8 +425,19 @@ public final class NpcCommand {
                     return 0;
                 }
             }
+            case "debugticks", "debug_ticks", "debug" -> {
+                final String v = value.toLowerCase();
+                if (v.equals("true") || v.equals("on") || v.equals("1") || v.equals("yes")) {
+                    config.setDebugTicks(true);
+                } else if (v.equals("false") || v.equals("off") || v.equals("0") || v.equals("no")) {
+                    config.setDebugTicks(false);
+                } else {
+                    source.sendFailure(Component.literal("Debug ticks must be true/false (or on/off/yes/no)"));
+                    return 0;
+                }
+            }
             default -> {
-                source.sendFailure(Component.literal("Unknown config key: " + key + ". Use: baseurl, apikey, model, sleepthreshold, maxtokens"));
+                source.sendFailure(Component.literal("Unknown config key: " + key + ". Use: baseurl, apikey, model, sleepthreshold, maxtokens, debugticks"));
                 return 0;
             }
         }
@@ -446,6 +457,7 @@ public final class NpcCommand {
                 + ", model: " + (config.getModel().isEmpty() ? "(not set)" : config.getModel())
                 + ", apiKey: " + maskedKey
                 + ", sleepThreshold: " + config.getSleepThreshold() + "%, maxTokens: " + config.getMaxTokens()
+                + ", debugTicks: " + (config.isDebugTicks() ? "on" : "off")
         ), false);
         return 1;
     }

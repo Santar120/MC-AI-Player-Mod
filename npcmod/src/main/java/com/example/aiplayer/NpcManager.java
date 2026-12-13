@@ -659,6 +659,15 @@ public final class NpcManager {
                     // REM memory-verification pass) instead of taking a normal turn. After sleeping it
                     // wakes with a small context and can keep going.
                     final NpcConfig sleepConfig = NpcConfig.load(finalServer);
+
+                    // Debug aid: if enabled, announce each autonomous AI tick in chat so the player can
+                    // see the cycle actually running (and confirm autonomy is wired up).
+                    if (sleepConfig.isDebugTicks()) {
+                        final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : npc.getUUID().toString();
+                        finalServer.getPlayerList().broadcastSystemMessage(
+                            net.minecraft.network.chat.Component.literal("[AI cycle] " + npcName + " starting an AI tick"), false);
+                    }
+
                     if (sleepConfig.isConfigured()) {
                         final NpcAgent probe = new NpcAgent(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
                         final int usage = probe.estimateContextUsage();

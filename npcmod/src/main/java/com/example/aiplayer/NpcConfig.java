@@ -34,6 +34,8 @@ public final class NpcConfig {
     private String model = "";
     private int sleepThreshold = DEFAULT_SLEEP_THRESHOLD;
     private int maxTokens = DEFAULT_MAX_TOKENS;
+    /** When true, each autonomous AI tick is announced in chat (debug aid to see the cycle running). */
+    private boolean debugTicks = false;
 
     public String getBaseUrl() {
         return baseUrl;
@@ -75,6 +77,15 @@ public final class NpcConfig {
         this.maxTokens = maxTokens;
     }
 
+    /** Returns whether autonomous AI ticks are announced in chat (debug aid). */
+    public boolean isDebugTicks() {
+        return debugTicks;
+    }
+
+    public void setDebugTicks(final boolean debugTicks) {
+        this.debugTicks = debugTicks;
+    }
+
     /** Returns whether an LLM connection is configured (base URL + model set). */
     public boolean isConfigured() {
         return baseUrl != null && !baseUrl.isEmpty() && model != null && !model.isEmpty();
@@ -106,6 +117,9 @@ public final class NpcConfig {
                 if (json.has("maxTokens")) {
                     config.maxTokens = json.get("maxTokens").getAsInt();
                 }
+                if (json.has("debugTicks")) {
+                    config.debugTicks = json.get("debugTicks").getAsBoolean();
+                }
             }
         } catch (final IOException | RuntimeException e) {
             LOGGER.error("Failed to load AI Player config", e);
@@ -125,6 +139,7 @@ public final class NpcConfig {
             json.addProperty("model", model);
             json.addProperty("sleepThreshold", sleepThreshold);
             json.addProperty("maxTokens", maxTokens);
+            json.addProperty("debugTicks", debugTicks);
 
             Files.writeString(path, GSON.toJson(json), StandardCharsets.UTF_8);
         } catch (final IOException e) {
