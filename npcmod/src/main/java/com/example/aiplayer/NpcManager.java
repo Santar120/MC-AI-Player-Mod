@@ -89,6 +89,12 @@ public final class NpcManager {
     private static final Map<UUID, NpcState> STATES = new ConcurrentHashMap<>();
 
     /**
+     * How many AI Players are currently running an LLM turn. Used to enforce the parallel_llm limit:
+     * when this reaches the configured maximum, no new turns start until one finishes.
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger ACTIVE_LLM_TURNS = new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /**
      * Recent chat messages heard by each NPC (keyed by NPC UUID), so the agent can see what nearby
      * players said and respond to it. Each entry is a list of "player: message" strings, most recent
      * last, capped to a small window.
@@ -777,8 +783,18 @@ public final class NpcManager {
             if (state.ticksSinceLastTurn < AUTONOMY_TURN_INTERVAL) {
                 continue;
             }
+
+            // Parallel-LLM limit: don't start a new turn if we've already hit the configured maximum
+            // of simultaneous LLM turns. (When parallel_llm is 1, this serializes turns; when higher,
+            // up to that many run at once.)
+            final NpcConfig parallelConfig = NpcConfig.load(server);
+            if (ACTIVE_LLM_TURNS.get() >= parallelConfig.getParallelLlm()) {
+                continue;
+            }
+
             state.ticksSinceLastTurn = 0;
             state.agentBusy = true;
+            ACTIVE_LLM_TURNS.incrementAndGet();
 
             // Capture what we need for the background task.
             final Mannequin npc = mannequin;
@@ -812,6 +828,7 @@ public final class NpcManager {
                     }
                     runAutonomousTurn(finalServer, npc);
                 } finally {
+                    ACTIVE_LLM_TURNS.decrementAndGet();
                     final NpcState s = STATES.get(npc.getUUID());
                     if (s != null) {
                         s.agentBusy = false;

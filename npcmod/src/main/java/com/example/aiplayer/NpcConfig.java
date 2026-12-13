@@ -36,6 +36,12 @@ public final class NpcConfig {
     private int maxTokens = DEFAULT_MAX_TOKENS;
     /** When true, each autonomous AI tick is announced in chat (debug aid to see the cycle running). */
     private boolean debugTicks = false;
+    /**
+     * How many AI Players can run LLM turns simultaneously. When >1, the context window is divided
+     * among them (e.g. 4 parallel = each NPC effectively gets 1/4 of the window). When 1 (default),
+     * turns run one at a time using the full window.
+     */
+    private int parallelLlm = 1;
 
     public String getBaseUrl() {
         return baseUrl;
@@ -86,6 +92,16 @@ public final class NpcConfig {
         this.debugTicks = debugTicks;
     }
 
+    /** Returns how many AI Players can run LLM turns simultaneously (1 = one at a time). */
+    public int getParallelLlm() {
+        return parallelLlm;
+    }
+
+    /** Sets how many AI Players can run LLM turns simultaneously (min 1, max 16). */
+    public void setParallelLlm(final int parallelLlm) {
+        this.parallelLlm = Math.max(1, Math.min(16, parallelLlm));
+    }
+
     /** Returns whether an LLM connection is configured (base URL + model set). */
     public boolean isConfigured() {
         return baseUrl != null && !baseUrl.isEmpty() && model != null && !model.isEmpty();
@@ -120,6 +136,9 @@ public final class NpcConfig {
                 if (json.has("debugTicks")) {
                     config.debugTicks = json.get("debugTicks").getAsBoolean();
                 }
+                if (json.has("parallelLlm")) {
+                    config.parallelLlm = json.get("parallelLlm").getAsInt();
+                }
             }
         } catch (final IOException | RuntimeException e) {
             LOGGER.error("Failed to load AI Player config", e);
@@ -140,6 +159,7 @@ public final class NpcConfig {
             json.addProperty("sleepThreshold", sleepThreshold);
             json.addProperty("maxTokens", maxTokens);
             json.addProperty("debugTicks", debugTicks);
+            json.addProperty("parallelLlm", parallelLlm);
 
             Files.writeString(path, GSON.toJson(json), StandardCharsets.UTF_8);
         } catch (final IOException e) {

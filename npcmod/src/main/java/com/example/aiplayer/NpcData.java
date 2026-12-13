@@ -22,6 +22,8 @@ public final class NpcData {
     private static final String TAG_FOOD_ITEM = "NpcFoodItem";
     private static final String TAG_EXHAUSTION = "NpcExhaustion";
     private static final String TAG_RELATIONSHIPS = "NpcRelationships";
+    private static final String TAG_PERSONALITY = "NpcPersonality";
+    private static final String TAG_GROW = "NpcGrow";
 
     /** Survival-style inventory size (36 slots, like a player). */
     public static final int INVENTORY_SIZE = 36;
@@ -131,6 +133,33 @@ public final class NpcData {
         entry.putString("relation", relation);
         relationships.add(entry);
         tag.put(TAG_RELATIONSHIPS, relationships);
+        setTag(npc, tag);
+    }
+
+    // ---- Personality ----
+
+    /** Returns the NPC's personality type (one of the 24), defaulting to true_neutral. */
+    public static String getPersonality(final Mannequin npc) {
+        final String personality = getTag(npc).getStringOr(TAG_PERSONALITY, "");
+        return personality.isEmpty() ? NpcPersonality.TRUE_NEUTRAL : personality;
+    }
+
+    /** Sets the NPC's personality type. */
+    public static void setPersonality(final Mannequin npc, final String personality) {
+        final CompoundTag tag = getTag(npc);
+        tag.putString(TAG_PERSONALITY, NpcPersonality.normalize(personality));
+        setTag(npc, tag);
+    }
+
+    /** Returns whether the NPC's personality is allowed to grow/evolve (default true). */
+    public static boolean getGrow(final Mannequin npc) {
+        return getTag(npc).getBooleanOr(TAG_GROW, true);
+    }
+
+    /** Sets whether the NPC's personality is allowed to grow/evolve. */
+    public static void setGrow(final Mannequin npc, final boolean grow) {
+        final CompoundTag tag = getTag(npc);
+        tag.putBoolean(TAG_GROW, grow);
         setTag(npc, tag);
     }
 

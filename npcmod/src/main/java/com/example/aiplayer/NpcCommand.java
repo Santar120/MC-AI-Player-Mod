@@ -4,7 +4,11 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.IntegerArgument;
@@ -43,7 +47,14 @@ public final class NpcCommand {
         return Commands.literal("ai-player")
             .then(
                 Commands.literal("spawn")
-                    .then(Commands.argument("name", StringArgument.word()).executes(NpcCommand::spawn))
+                    .then(Commands.argument("name", StringArgument.word())
+                        .executes(NpcCommand::spawn)
+                        .then(Commands.argument("personality", StringArgument.word())
+                            .suggests(SUGGEST_PERSONALITIES)
+                            .executes(NpcCommand::spawn)
+                            .then(Commands.argument("grow", StringArgument.word())
+                                .suggests(SUGGEST_GROW)
+                                .executes(NpcCommand::spawn))))
             )
             .then(
                 Commands.literal("setbehavior")
@@ -105,6 +116,7 @@ public final class NpcCommand {
                 Commands.literal("config")
                     .then(Commands.literal("set")
                         .then(Commands.argument("key", StringArgument.word())
+                            .suggests(SUGGEST_CONFIG_KEYS)
                             .then(Commands.argument("value", StringArgument.greedyString())
                                 .executes(NpcCommand::configSet))))
                     .then(Commands.literal("show").executes(NpcCommand::configShow))
@@ -120,6 +132,30 @@ public final class NpcCommand {
     private static int spawn(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
         final String name = StringArgument.getString(ctx, "name");
+
+        // Optional personality and grow arguments. /ai-player spawn <name> [personality] [grow].
+        // personality: one of the 24 types (see NpcPersonality.ALL); grow: true/false (default true).
+        String personality = NpcPersonality.TRUE_NEUTRAL;
+        boolean grow = true;
+        final String personalityArg = optionalString(ctx, "personality");
+        if (personalityArg != null) {
+            if (!NpcPersonality.isValid(personalityArg)) {
+                throw new SimpleCommandExceptionType(Component.literal(
+                    "Unknown personality '" + personalityArg + "'. Valid options: " + String.join(", ", NpcPersonality.ALL))).create();
+            }
+            personality = NpcPersonality.normalize(personalityArg);
+        }
+        final String growArg = optionalString(ctx, "grow");
+        if (growArg != null) {
+            final String g = growArg.toLowerCase();
+            if (g.equals("true") || g.equals("yes") || g.equals("on") || g.equals("1")) {
+                grow = true;
+            } else if (g.equals("false") || g.equals("no") || g.equals("off") || g.equals("0")) {
+                grow = false;
+            } else {
+                throw new SimpleCommandExceptionType(Component.literal("Grow must be true or false")).create();
+            }
+        }
 
         // Resolve the player profile for the skin.
         // Try to look up the named player's real profile (so the NPC gets that player's skin).
@@ -154,11 +190,32 @@ public final class NpcCommand {
             source.sendFailure(Component.literal("Failed to spawn AI Player '" + name + "' (could not add entity to world)"));
             return 0;
         }
+        // Apply the chosen personality and grow flag.
+        NpcData.setPersonality(spawned, personality);
+        NpcData.setGrow(spawned, grow);
         // Persist the new NPC to disk immediately.
         NpcManager.forceSave(source.getLevel());
+        NpcFileStorage.save(source.getServer(), spawned);
         final UUID spawnedUuid = spawned.getUUID();
-        source.sendSuccess(() -> Component.literal("Added AI Player '" + name + "' [" + spawnedUuid + "]"), true);
+        final String finalPersonality = personality;
+        final boolean finalGrow = grow;
+        source.sendSuccess(() -> Component.literal("Added AI Player '" + name + "' [" + spawnedUuid + "] personality: "
+            + finalPersonality + (finalGrow ? " (growable)" : " (locked)")), true);
         return 1;
+    }
+
+    /**
+     * Reads an optional command argument, returning null if it wasn't provided. Brigadier has no
+     * hasArgument check, so we inspect the raw input: if the argument name appears as a literal token
+     * in the input, it was provided.
+     */
+    private static String optionalString(final CommandContext<CommandSourceStack> ctx, final String name) {
+        try {
+            return ctx.getArgument(name, String.class);
+        } catch (final IllegalArgumentException e) {
+            // The argument wasn't registered/provided for this invocation.
+            return null;
+        }
     }
 
     private static int setBehavior(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
@@ -548,5 +605,39 @@ public final class NpcCommand {
             }
         });
         return 1;
+    }
+
+    // ---- Tab-completion suggestions for selectable options ----
+
+    /** Suggests the valid config keys for /ai-player config set <key>. */
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_CONFIG_KEYS = (ctx, builder) -> {
+        for (final String key : new String[] {"baseurl", "apikey", "model", "sleepthreshold", "maxtokens", "debugticks", "parallellm"}) {
+            builder.suggest(key);
+        }
+        return builder.buildFuture();
+    };
+
+    /** Suggests the 24 personality types for /ai-player spawn <name> <personality>. */
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_PERSONALITIES = (ctx, builder) -> {
+        for (final String personality : NpcPersonality.ALL) {
+            builder.suggest(personality);
+        }
+        return builder.buildFuture();
+    };
+
+    /** Suggests true/false for the grow argument. */
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_GROW = (ctx, builder) -> {
+        builder.suggest("true");
+        builder.suggest("false");
+        return builder.buildFuture();
+    };
+
+    /** Suggests common values for a config key (e.g. true/false for debugticks, numbers for parallels). */
+    private static CompletableFuture<Suggestions> suggestConfigValue(final CommandContext<CommandSourceStack> ctx, final SuggestionsBuilder builder) {
+        // The value argument is greedy, so we can't easily know the key here; suggest the common
+        // boolean/number options that apply across keys.
+        builder.suggest("true");
+        builder.suggest("false");
+        return builder.buildFuture();
     }
 }

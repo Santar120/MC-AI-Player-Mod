@@ -189,6 +189,19 @@ public final class NpcAgent {
         sb.append("You can move, look around, mine and gather resources, build, eat, chat with players, and remember things. ");
         sb.append("Act autonomously and stay in character. Use your tools to interact with the world.\n\n");
 
+        // Personality: a soft guide that nudges behavior but doesn't hard-override the LLM's agency.
+        final String personality = NpcData.getPersonality(npc);
+        sb.append("Your personality: ").append(NpcPersonality.describe(personality)).append(" ");
+        if (NpcData.getGrow(npc)) {
+            sb.append("This personality is part of who you are, but you can grow and change over time based on your ");
+            sb.append("experiences and memories — you might become more good or evil, more chaotic or lawful, etc. ");
+            sb.append("Let your personality influence your choices, but it's a guide, not a command: you still decide ");
+            sb.append("your actions (even aggressive ones are your choice, not forced by your personality).\n");
+        } else {
+            sb.append("This personality is fixed and part of who you are — stay consistent with it.\n");
+        }
+        sb.append("\n");
+
         // Survival state so the NPC is aware of hunger/health without needing to call perceive.
         sb.append("Your current state: health ").append(String.format("%.1f", npc.getHealth()))
             .append("/").append(String.format("%.1f", npc.getMaxHealth()))
@@ -289,8 +302,17 @@ public final class NpcAgent {
                 chars += msg.content.length();
             }
         }
-        // Assume a 8192-token context window as a fallback (Daily's fallbackContextWindow).
-        final int windowTokens = 8192;
+        // Assume a 8192-token context window as a fallback (Daily's fallbackContextWindow). When
+        // parallel_llm is set higher than 1, the effective window is divided among the running NPCs
+        // (e.g. 4 parallel = each gets 1/4 of the window), so the sleep gate triggers sooner.
+        int windowTokens = 8192;
+        try {
+            final NpcConfig config = NpcConfig.load(server);
+            final int parallel = Math.max(1, config.getParallelLlm());
+            windowTokens = Math.max(1, windowTokens / parallel);
+        } catch (final RuntimeException ignored) {
+            // Fall back to the full window if the config can't be read.
+        }
         final int usedTokens = estimateTokens(String.valueOf(chars));
         return Math.min(100, (usedTokens * 100) / windowTokens);
     }
