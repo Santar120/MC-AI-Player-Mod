@@ -64,6 +64,7 @@ public final class NpcToolRegistry {
         tools.add(new MineBlockTool());
         tools.add(new PlaceBlockTool());
         tools.add(new EatTool());
+        tools.add(new MoveTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -746,6 +747,128 @@ public final class NpcToolRegistry {
         /** Returns true if the stack is an edible food item. */
         private boolean isFood(final net.minecraft.world.item.ItemStack stack) {
             return stack.get(net.minecraft.core.component.DataComponents.FOOD) != null;
+        }
+    }
+
+    /**
+     * move — walk the NPC in a direction (forward/backward/left/right) or turn it. This is how the
+     * NPC relocates itself — e.g. to step back from a ledge, walk to a tree to gather wood, or reach
+     * a build site. Without this the NPC could mine/place/eat but could not walk anywhere.
+     */
+    private final class MoveTool implements Tool {
+        @Override
+        public String name() {
+            return "move";
+        }
+
+        @Override
+        public String description() {
+            return "Move yourself: walk forward, backward, left, or right, and/or turn to face a "
+                + "direction. Use this to reposition — e.g. step back from a ledge, walk toward a "
+                + "tree to gather wood, or reach a build site. You can combine a walk direction with "
+                + "a turn in one call.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject walk = new JsonObject();
+            walk.addProperty("type", "string");
+            final JsonArray walkDirs = new JsonArray();
+            walkDirs.add("forward");
+            walkDirs.add("backward");
+            walkDirs.add("left");
+            walkDirs.add("right");
+            walk.add("enum", walkDirs);
+            walk.addProperty("description", "Optional: which way to walk relative to where you face.");
+            properties.add("walk", walk);
+            final JsonObject turn = new JsonObject();
+            turn.addProperty("type", "string");
+            final JsonArray turnDirs = new JsonArray();
+            turnDirs.add("north");
+            turnDirs.add("south");
+            turnDirs.add("east");
+            turnDirs.add("west");
+            turn.add("enum", turnDirs);
+            turn.addProperty("description", "Optional: turn to face this compass direction.");
+            properties.add("turn", turn);
+            final JsonObject steps = new JsonObject();
+            steps.addProperty("type", "integer");
+            steps.addProperty("description", "Optional: how many steps to walk (default 1, max 8).");
+            properties.add("steps", steps);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String walk = arguments.has("walk") ? arguments.get("walk").getAsString().toLowerCase() : "";
+            final String turn = arguments.has("turn") ? arguments.get("turn").getAsString().toLowerCase() : "";
+            final int steps = arguments.has("steps") ? Math.max(1, Math.min(8, arguments.get("steps").getAsInt())) : 1;
+
+            if (walk.isEmpty() && turn.isEmpty()) {
+                return "Error: provide at least one of 'walk' (forward/backward/left/right) or 'turn' (north/south/east/west).";
+            }
+
+            // Turn to face a compass direction first (if requested).
+            if (!turn.isEmpty()) {
+                final float yaw = switch (turn) {
+                    case "north" -> 180.0F;
+                    case "south" -> 0.0F;
+                    case "east" -> 90.0F;
+                    case "west" -> 270.0F;
+                    default -> npc.getYRot();
+                };
+                npc.setYRot(yaw);
+                npc.setYBodyRot(yaw);
+                npc.setYHeadRot(yaw);
+            }
+
+            // Walk in the requested direction relative to where the NPC now faces.
+            if (!walk.isEmpty()) {
+                final net.minecraft.core.Direction facing = npc.getDirection();
+                final net.minecraft.core.BlockPos target = switch (walk) {
+                    case "backward" -> npc.blockPosition().relative(facing.getOpposite());
+                    case "left" -> npc.blockPosition().relative(facing.getClockWise());
+                    case "right" -> npc.blockPosition().relative(facing.getCounterClockWise());
+                    default -> npc.blockPosition().relative(facing); // forward
+                };
+
+                // Step the NPC toward the target block, one block per step, using physics movement so
+                // it collides with terrain and falls if there's no ground.
+                final double dx = target.getX() - npc.getX();
+                final double dz = target.getZ() - npc.getZ();
+                final double len = Math.sqrt(dx * dx + dz * dz);
+                if (len > 0.001) {
+                    final double speed = 0.3; // blocks per step
+                    npc.setDeltaMovement(
+                        npc.getDeltaMovement().x + (dx / len) * speed,
+                        npc.getDeltaMovement().y,
+                        npc.getDeltaMovement().z + (dz / len) * speed
+                    );
+                }
+                // Apply the movement over the requested number of steps.
+                for (int i = 0; i < steps; i++) {
+                    npc.move(net.minecraft.world.entity.MoverType.SELF, npc.getDeltaMovement());
+                }
+                // Walking adds a small amount of exhaustion.
+                NpcData.addExhaustion(npc, 0.02F * steps);
+            }
+
+            // Report where the NPC ended up and whether it has solid ground beneath it.
+            final net.minecraft.core.BlockPos feet = npc.blockPosition();
+            final net.minecraft.world.level.block.state.BlockState below = npc.level().getBlockState(feet.below());
+            final boolean hasGround = !below.isAir() && below.isSolid();
+            final StringBuilder sb = new StringBuilder();
+            sb.append("Moved. Now at x=").append(feet.getX()).append(", y=").append(feet.getY())
+                .append(", z=").append(feet.getZ()).append(", facing ").append(npc.getDirection().getName()).append(".");
+            sb.append(hasGround
+                ? " There is solid ground beneath you (" + below.getBlock().getName().getString() + ")."
+                : " WARNING: there is no solid ground beneath you — you may be on a ledge or falling.");
+            return sb.toString();
         }
     }
 
