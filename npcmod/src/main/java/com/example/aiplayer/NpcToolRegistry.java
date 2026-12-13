@@ -837,25 +837,14 @@ public final class NpcToolRegistry {
                     default -> npc.blockPosition().relative(facing); // forward
                 };
 
-                // Step the NPC toward the target block, one block per step, using physics movement so
-                // it collides with terrain and falls if there's no ground.
-                final double dx = target.getX() - npc.getX();
-                final double dz = target.getZ() - npc.getZ();
-                final double len = Math.sqrt(dx * dx + dz * dz);
-                if (len > 0.001) {
-                    final double speed = 0.3; // blocks per step
-                    npc.setDeltaMovement(
-                        npc.getDeltaMovement().x + (dx / len) * speed,
-                        npc.getDeltaMovement().y,
-                        npc.getDeltaMovement().z + (dz / len) * speed
-                    );
+                // Set a smooth-walk target that the NPC's tick handler progresses over time (one step
+                // per few ticks), so the NPC visibly strides instead of snapping in a single tick.
+                final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+                if (state != null) {
+                    state.walkTarget = net.minecraft.world.phys.Vec3.atCenterOf(target);
+                    state.walkStepsRemaining = steps;
+                    state.walkTickCounter = 0;
                 }
-                // Apply the movement over the requested number of steps.
-                for (int i = 0; i < steps; i++) {
-                    npc.move(net.minecraft.world.entity.MoverType.SELF, npc.getDeltaMovement());
-                }
-                // Walking adds a small amount of exhaustion.
-                NpcData.addExhaustion(npc, 0.02F * steps);
             }
 
             // Report where the NPC ended up and whether it has solid ground beneath it.

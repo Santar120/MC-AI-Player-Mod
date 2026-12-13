@@ -57,6 +57,14 @@ public final class NpcManager {
         public boolean agentBusy = false;
         /** Ticks since the last autonomous turn, used to pace turns. */
         public int ticksSinceLastTurn = 0;
+
+        // ---- Smooth walking (set by the move tool, progressed by the tick handler) ----
+        /** The block position the NPC is walking toward; null when not walking. */
+        public Vec3 walkTarget;
+        /** Remaining walk steps toward the target. */
+        public int walkStepsRemaining = 0;
+        /** Ticks since the last walk step (used to pace walking one step per few ticks). */
+        public int walkTickCounter = 0;
     }
 
     /** Number of chunks (radius) to force-load around each NPC. */
@@ -348,6 +356,9 @@ public final class NpcManager {
                 tickSurvival(mannequin, state, level, hardcore);
 
                 state.tick++;
+                // Progress any in-progress smooth walk (set by the move tool) one step per few ticks,
+                // so the NPC visibly strides instead of snapping in a single tick.
+                tickSmoothWalk(mannequin, state);
                 switch (state.behavior) {
                     case JUMP_IN_CIRCLES -> tickJumpInCircles(mannequin, state);
                     case WANDER -> tickWander(mannequin, state);
@@ -598,6 +609,51 @@ public final class NpcManager {
         // Walking adds a small amount of exhaustion (vanilla walking on the ground is free, but this
         // keeps wandering NPCs from starving indefinitely; a gentle trickle).
         NpcData.addExhaustion(mannequin, 0.02F);
+    }
+
+    /**
+     * Progresses an in-progress smooth walk (set by the move tool) one step every few ticks, so the
+     * NPC visibly strides toward its target instead of snapping there in a single tick. Each step
+     * nudges the NPC toward the target using physics movement (so it collides with terrain and falls
+     * if there's no ground), and the walk ends when the steps run out or the NPC reaches the target.
+     */
+    private static void tickSmoothWalk(final Mannequin mannequin, final NpcState state) {
+        if (state.walkTarget == null || state.walkStepsRemaining <= 0) {
+            return;
+        }
+
+        // Pace: take one walk step every 5 ticks (a quarter-second), like a normal walking cadence.
+        state.walkTickCounter++;
+        if (state.walkTickCounter < 5) {
+            return;
+        }
+        state.walkTickCounter = 0;
+
+        // Nudge the NPC toward the target.
+        final double dx = state.walkTarget.x - mannequin.getX();
+        final double dz = state.walkTarget.z - mannequin.getZ();
+        final double dist = Math.sqrt(dx * dx + dz * dz);
+        if (dist < 0.2) {
+            // Reached the target: stop walking.
+            state.walkTarget = null;
+            state.walkStepsRemaining = 0;
+            mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
+            return;
+        }
+
+        final double speed = 0.3; // blocks per step
+        mannequin.setDeltaMovement(
+            mannequin.getDeltaMovement().x + (dx / dist) * speed,
+            mannequin.getDeltaMovement().y,
+            mannequin.getDeltaMovement().z + (dz / dist) * speed
+        );
+        mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
+
+        state.walkStepsRemaining--;
+        NpcData.addExhaustion(mannequin, 0.02F);
+        if (state.walkStepsRemaining <= 0) {
+            state.walkTarget = null;
+        }
     }
 
     // ---- Autonomy (LLM-driven) ----
