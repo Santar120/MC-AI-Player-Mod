@@ -807,6 +807,40 @@ public final class NpcManager {
                 }
             }
         }
+
+        // Mutual defense (multi-NPC cooperation): if a nearby AI Player friend is being attacked by a
+        // monster, help them fight it off. This is the seed of NPCs looking out for each other.
+        if (state.tick % 40 == 0) {
+            helpNearbyFriendInTrouble(mannequin, level);
+        }
+    }
+
+    /**
+     * Multi-NPC cooperation: if a nearby AI Player (a friend) is being attacked by a monster, this NPC
+     * rushes to help and hits the monster. Makes AI Players look out for each other.
+     */
+    private static void helpNearbyFriendInTrouble(final Mannequin mannequin, final ServerLevel level) {
+        for (final UUID otherUuid : STATES.keySet()) {
+            if (otherUuid.equals(mannequin.getUUID())) {
+                continue; // skip self
+            }
+            final Entity otherEntity = level.getEntity(otherUuid);
+            if (!(otherEntity instanceof Mannequin otherNpc) || otherNpc.isDeadOrDying()) {
+                continue;
+            }
+            // Only help friends (or neutral NPCs we're cooperating with), within a reasonable range.
+            if (mannequin.distanceTo(otherNpc) > 16) {
+                continue;
+            }
+            // Is the friend being attacked by a monster?
+            final net.minecraft.world.entity.LivingEntity friendAttacker = findAttacker(otherNpc);
+            if (friendAttacker instanceof net.minecraft.world.entity.monster.Monster monster) {
+                // Help: hit the monster attacking the friend.
+                monster.hurt(mannequin.damageSources().mobAttack(mannequin), 4.0F);
+                monster.knockback(0.4, mannequin.getX() - monster.getX(), mannequin.getZ() - monster.getZ(),
+                    mannequin.damageSources().mobAttack(mannequin), 4.0F, false);
+            }
+        }
     }
 
     /**

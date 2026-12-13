@@ -30,7 +30,9 @@ public final class NpcData {
     private static final String TAG_HOME_Y = "NpcHomeY";
     private static final String TAG_HOME_Z = "NpcHomeZ";
     private static final String TAG_BED_X = "NpcBedX";
+    private static final String TAG_GOAL = "NpcGoal";
     private static final String TAG_BED_Y = "NpcBedY";
+    private static final String TAG_SKILLS = "NpcSkills";
     private static final String TAG_BED_Z = "NpcBedZ";
 
     /** Survival-style inventory size (36 slots, like a player). */
@@ -195,6 +197,132 @@ public final class NpcData {
         final CompoundTag tag = getTag(npc);
         tag.putInt(TAG_SOCIAL, Math.max(0, Math.min(20, social)));
         setTag(npc, tag);
+    }
+
+    // ---- Mood (derived from needs; colors behavior and speech) ----
+
+    /**
+     * Computes the NPC's current mood from its needs and health. This is a lightweight emotional state
+     * that colors how the NPC acts and talks — it's derived (not stored), so it always reflects the
+     * NPC's actual condition. Returns a short mood label plus a description for the agent prompt.
+     */
+    public static String describeMood(final Mannequin npc) {
+        final int hunger = getHunger(npc);
+        final int comfort = getComfort(npc);
+        final int social = getSocial(npc);
+        final float healthRatio = npc.getMaxHealth() > 0 ? npc.getHealth() / npc.getMaxHealth() : 1.0F;
+
+        // Any need critically low, or badly hurt -> distressed.
+        if (hunger <= 4 || comfort <= 4 || social <= 4 || healthRatio < 0.35F) {
+            if (healthRatio < 0.35F) {
+                return "feeling weak and hurt — you're struggling to stay on your feet";
+            }
+            if (hunger <= 4) {
+                return "feeling starving and desperate — your stomach is aching";
+            }
+            if (comfort <= 4) {
+                return "feeling exhausted and worn out — you're desperate for rest";
+            }
+            return "feeling lonely and down — you could really use some company";
+        }
+
+        // Everything is high -> joyful/content.
+        if (hunger >= 16 && comfort >= 16 && social >= 16 && healthRatio > 0.85F) {
+            return "feeling joyful and content — things are good and you're in a great mood";
+        }
+
+        // Mixed: some needs met, one or two lacking -> uneasy.
+        if (hunger < 10 || comfort < 10 || social < 10) {
+            return "feeling a bit off — something's bothering you (you're a little hungry, tired, or lonely)";
+        }
+
+        // Default: steady.
+        return "feeling steady and okay — nothing's wrong, you're in a calm mood";
+    }
+
+    // ---- Long-term goal (a direction above short-term plans) ----
+
+    /** Returns the NPC's current long-term goal, or null if it hasn't set one. */
+    public static String getGoal(final Mannequin npc) {
+        final String goal = getTag(npc).getStringOr(TAG_GOAL, "");
+        return goal.isEmpty() ? null : goal;
+    }
+
+    /** Sets the NPC's long-term goal (e.g. "build a castle", "become the best blacksmith"). */
+    public static void setGoal(final Mannequin npc, final String goal) {
+        final CompoundTag tag = getTag(npc);
+        if (goal == null || goal.isEmpty()) {
+            tag.remove(TAG_GOAL);
+        } else {
+            tag.putString(TAG_GOAL, goal);
+        }
+        setTag(npc, tag);
+    }
+
+    // ---- Skills (proficiency that improves with practice) ----
+
+    /** The skill names the NPC can improve. */
+    public static final String SKILL_MINING = "mining";
+    public static final String SKILL_BUILDING = "building";
+    public static final String SKILL_COMBAT = "combat";
+    public static final String SKILL_FISHING = "fishing";
+    public static final String SKILL_CRAFTING = "crafting";
+
+    /** Returns the NPC's level in the given skill (0 if never practiced). */
+    public static int getSkillLevel(final Mannequin npc, final String skill) {
+        final ListTag skills = getTag(npc).getListOrEmpty(TAG_SKILLS);
+        for (final Tag entry : skills) {
+            if (entry instanceof CompoundTag compound && skill.equals(compound.getStringOr("skill", ""))) {
+                return compound.getIntOr("level", 0);
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Adds experience to the given skill and levels it up when enough experience has accumulated
+     * (each level costs a bit more than the last). Returns the new level.
+     */
+    public static int addSkillXp(final Mannequin npc, final String skill, final int xp) {
+        final CompoundTag tag = getTag(npc);
+        ListTag skills = tag.getListOrEmpty(TAG_SKILLS);
+        CompoundTag entry = null;
+        for (final Tag t : skills) {
+            if (t instanceof CompoundTag compound && skill.equals(compound.getStringOr("skill", ""))) {
+                entry = compound;
+                break;
+            }
+        }
+        if (entry == null) {
+            entry = new CompoundTag();
+            entry.putString("skill", skill);
+            entry.putInt("xp", 0);
+            entry.putInt("level", 0);
+            skills.add(entry);
+        }
+        int newXp = entry.getIntOr("xp", 0) + xp;
+        int level = entry.getIntOr("level", 0);
+        // Each level requires 100 + (level * 50) xp.
+        while (newXp >= 100 + (level * 50)) {
+            newXp -= (100 + (level * 50));
+            level++;
+        }
+        entry.putInt("xp", newXp);
+        entry.putInt("level", level);
+        tag.put(TAG_SKILLS, skills);
+        setTag(npc, tag);
+        return level;
+    }
+
+    /** Returns a short description of the NPC's skills, for the agent prompt. */
+    public static String describeSkills(final Mannequin npc) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append("mining ").append(getSkillLevel(npc, SKILL_MINING))
+            .append(", building ").append(getSkillLevel(npc, SKILL_BUILDING))
+            .append(", combat ").append(getSkillLevel(npc, SKILL_COMBAT))
+            .append(", fishing ").append(getSkillLevel(npc, SKILL_FISHING))
+            .append(", crafting ").append(getSkillLevel(npc, SKILL_CRAFTING));
+        return sb.toString();
     }
 
     // ---- Designated food item ----

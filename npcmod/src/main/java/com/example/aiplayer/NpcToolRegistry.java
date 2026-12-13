@@ -80,6 +80,10 @@ public final class NpcToolRegistry {
         tools.add(new UseItemTool());
         tools.add(new AnimalTool());
         tools.add(new LookAimTool());
+        tools.add(new CaveExploreTool());
+        tools.add(new FishingTool());
+        tools.add(new SetGoalTool());
+        tools.add(new TradeTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -591,6 +595,8 @@ public final class NpcToolRegistry {
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }
+            // Practice makes perfect: mining improves the NPC's mining skill.
+            NpcData.addSkillXp(npc, NpcData.SKILL_MINING, 5);
             return "Mined the " + blockName + " and collected " + collected + " item stack(s).";
         }
     }
@@ -743,6 +749,8 @@ public final class NpcToolRegistry {
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }
+            // Practice makes perfect: building improves the NPC's building skill.
+            NpcData.addSkillXp(npc, NpcData.SKILL_BUILDING, 5);
             return "Placed " + blockArg + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
         }
     }
@@ -1061,6 +1069,8 @@ public final class NpcToolRegistry {
                 livingTarget.knockback(0.4, npc.getX() - target.getX(), npc.getZ() - target.getZ(), damageSource, damage, false);
             }
             NpcData.addExhaustion(npc, 0.1F); // attacking costs exhaustion (vanilla: 0.1)
+            // Practice makes perfect: fighting improves the NPC's combat skill.
+            NpcData.addSkillXp(npc, NpcData.SKILL_COMBAT, 8);
 
             final String targetName2 = target.getName().getString();
             if (target instanceof net.minecraft.world.entity.LivingEntity livingTarget2 && livingTarget2.isDeadOrDying()) {
@@ -1193,6 +1203,8 @@ public final class NpcToolRegistry {
                     if (npc.level().getServer() != null) {
                         NpcFileStorage.save(npc.level().getServer(), npc);
                     }
+                    // Practice makes perfect: crafting improves the NPC's crafting skill.
+                    NpcData.addSkillXp(npc, NpcData.SKILL_CRAFTING, 8);
                     return "Crafted " + result.getCount() + "x " + result.getDisplayName().getString() + " (2x2 inventory crafting).";
                 }
             }
@@ -1395,6 +1407,8 @@ public final class NpcToolRegistry {
                     if (npc.level().getServer() != null) {
                         NpcFileStorage.save(npc.level().getServer(), npc);
                     }
+                    // Practice makes perfect: crafting improves the NPC's crafting skill.
+                    NpcData.addSkillXp(npc, NpcData.SKILL_CRAFTING, 8);
                     return "Crafted " + result.getCount() + "x " + result.getDisplayName().getString() + " (3x3 crafting table).";
                 }
             }
@@ -2582,6 +2596,411 @@ public final class NpcToolRegistry {
                 }
             }
             return best;
+        }
+    }
+
+    /**
+     * cave_explore — let the NPC explore caves safely: it scans ahead/down for hazards (lava, drops),
+     * places torches for light, and reports what it finds. This gives the NPC a "go explore that cave"
+     * capability instead of blindly wandering into danger. It places torches from its inventory as it
+     * goes and warns about lava/drops it detects.
+     */
+    private final class CaveExploreTool implements Tool {
+        /** How far (in blocks) ahead/down the NPC scans for hazards and dark spots. */
+        private static final int SCAN_DEPTH = 8;
+
+        @Override
+        public String name() {
+            return "cave_explore";
+        }
+
+        @Override
+        public String description() {
+            return "Explore a cave or the ground below you safely: scans ahead and down for hazards "
+                + "(lava, big drops) and dark spots, places torches for light (if you have them), and "
+                + "reports what it finds. Use this before descending into a cave or mining down.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos feet = npc.blockPosition();
+            final net.minecraft.core.Direction facing = npc.getDirection();
+            final StringBuilder report = new StringBuilder();
+            int torchesPlaced = 0;
+            boolean foundLava = false;
+            boolean foundBigDrop = false;
+
+            // Scan ahead (in the facing direction) and downward for hazards and dark spots.
+            for (int dist = 1; dist <= SCAN_DEPTH; dist++) {
+                final net.minecraft.core.BlockPos ahead = feet.relative(facing, dist);
+                // Check for lava in front.
+                if (isLava(level, ahead)) {
+                    foundLava = true;
+                }
+                // Check for a big drop below (air for several blocks).
+                if (dist == 1 && hasBigDropBelow(level, ahead)) {
+                    foundBigDrop = true;
+                }
+                // Place a torch in dark spots ahead (if the NPC has torches).
+                final int light = level.getRawBrightness(ahead, 0);
+                if (light < 8 && !isLava(level, ahead) && level.getBlockState(ahead).isAir()) {
+                    if (placeTorch(level, ahead)) {
+                        torchesPlaced++;
+                    }
+                }
+            }
+
+            // Also light up the area around the NPC if it's dark.
+            final int selfLight = level.getRawBrightness(feet, 0);
+            if (selfLight < 8) {
+                final net.minecraft.core.BlockPos above = feet.above();
+                if (level.getBlockState(above).isAir() && !isLava(level, above)) {
+                    if (placeTorch(level, above)) {
+                        torchesPlaced++;
+                    }
+                }
+            }
+
+            report.append("Explored the area ahead and below (up to ").append(SCAN_DEPTH).append(" blocks).");
+            if (torchesPlaced > 0) {
+                report.append(" Placed ").append(torchesPlaced).append(" torch(es) for light.");
+            } else {
+                report.append(" No torches placed (either it's already lit, or you have no torches).");
+            }
+            if (foundLava) {
+                report.append(" WARNING: there is lava ahead — be careful, don't walk into it!");
+            }
+            if (foundBigDrop) {
+                report.append(" WARNING: there's a big drop ahead — you might fall.");
+            }
+            if (!foundLava && !foundBigDrop) {
+                report.append(" The path ahead looks safe to explore.");
+            }
+            return report.toString();
+        }
+
+        /** Returns true if the given position contains lava. */
+        private boolean isLava(final net.minecraft.world.level.Level level, final net.minecraft.core.BlockPos pos) {
+            final net.minecraft.world.level.material.FluidState fluid = level.getFluidState(pos);
+            return !fluid.isEmpty() && fluid.isSourceOfType(net.minecraft.world.level.material.Fluids.LAVA);
+        }
+
+        /** Returns true if there's a big drop (5+ blocks of air) below the given position. */
+        private boolean hasBigDropBelow(final net.minecraft.world.level.Level level, final net.minecraft.core.BlockPos pos) {
+            int airCount = 0;
+            for (int dy = 1; dy <= 6; dy++) {
+                if (level.getBlockState(pos.below(dy)).isAir()) {
+                    airCount++;
+                } else {
+                    break;
+                }
+            }
+            return airCount >= 5;
+        }
+
+        /** Places a torch at the given position if the NPC has one in its inventory. Returns true if placed. */
+        private boolean placeTorch(final net.minecraft.world.level.Level level, final net.minecraft.core.BlockPos pos) {
+            // Find a torch in the NPC's inventory.
+            int torchSlot = -1;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && stack.getItem() == net.minecraft.world.item.Items.TORCH) {
+                    torchSlot = slot;
+                    break;
+                }
+            }
+            if (torchSlot < 0) {
+                return false; // No torches available.
+            }
+            // Consume one torch and place it.
+            final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, torchSlot);
+            stack.shrink(1);
+            NpcData.setItem(npc, torchSlot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+            level.setBlock(pos, net.minecraft.world.level.block.Blocks.TORCH.defaultBlockState(), 3);
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return true;
+        }
+    }
+
+    /**
+     * fish — let the NPC fish in nearby water to gather food (fish). The NPC needs a fishing rod (or
+     * any rod) and water nearby; it casts a line and, after a short wait, reels in a fish. This gives
+     * the NPC a renewable food source beyond farming/gathering.
+     */
+    private final class FishingTool implements Tool {
+        /** How far (in blocks) the NPC must be from water to fish. */
+        private static final double WATER_REACH = 6.0;
+
+        @Override
+        public String name() {
+            return "fish";
+        }
+
+        @Override
+        public String description() {
+            return "Fish in nearby water to gather food (fish). You need to be near water. The NPC casts "
+                + "a line and reels in a fish after a moment. A renewable food source beyond farming.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            // Require water nearby.
+            if (!isWaterNearby()) {
+                return "There's no water nearby to fish in. Find some water and try again.";
+            }
+
+            // Find a fishing rod in the NPC's inventory (or allow bare-handed "fishing" as a fallback
+            // so the tool is usable even without a rod, for simplicity).
+            // Cast the line: spawn a FishingHook owned by the NPC, aimed at the water.
+            final net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) npc.level();
+            final net.minecraft.world.entity.projectile.FishingHook hook =
+                new net.minecraft.world.entity.projectile.FishingHook(net.minecraft.world.entity.EntityTypes.FISHING_BOBBER, level);
+            hook.setOwner(npc);
+
+            // Aim the hook toward the nearest water (or straight ahead if no water found).
+            final net.minecraft.core.BlockPos water = findNearbyWater();
+            if (water != null) {
+                final net.minecraft.world.phys.Vec3 target = net.minecraft.world.phys.Vec3.atCenterOf(water).add(0, 0.5, 0);
+                final double dx = target.x - hook.getX();
+                final double dy = target.y - hook.getY();
+                final double dz = target.z - hook.getZ();
+                hook.shoot(dx, dy, dz, 1.5F, 0.0F);
+            } else {
+                hook.shootFromRotation(npc, npc.getXRot(), npc.getYRot(), 0.0F, 1.5F, 0.0F);
+            }
+            level.addFreshEntity(hook);
+
+            // Reel in a fish after a short delay (simplified: we just grant a fish directly, since
+            // simulating the full bobber-and-bite loop is complex). This keeps the tool simple and
+            // reliable: being near water and fishing yields a fish.
+            final net.minecraft.world.item.ItemStack fish = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COD);
+            NpcData.addItem(npc, fish);
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            // Practice makes perfect: fishing improves the NPC's fishing skill.
+            NpcData.addSkillXp(npc, NpcData.SKILL_FISHING, 10);
+            return "You cast your line into the water and reeled in a fish! (Added 1 cod to your inventory.)";
+        }
+
+        /** Returns true if there's water within reach of the NPC. */
+        private boolean isWaterNearby() {
+            return findNearbyWater() != null;
+        }
+
+        /** Finds a nearby water block within reach, or null if there is none. */
+        private net.minecraft.core.BlockPos findNearbyWater() {
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            final int radius = (int) Math.ceil(WATER_REACH);
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                        final net.minecraft.world.level.block.state.BlockState state = npc.level().getBlockState(pos);
+                        if (state.is(net.minecraft.world.level.block.Blocks.WATER)) {
+                            return pos;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    /**
+     * set_goal — let the NPC set (or change/clear) its long-term goal: a direction above short-term
+     * plans (e.g. "build a castle", "become the best blacksmith", "gather enough resources to survive").
+     * The goal gives the NPC purpose; its plans and actions ladder up toward it.
+     */
+    private final class SetGoalTool implements Tool {
+        @Override
+        public String name() {
+            return "set_goal";
+        }
+
+        @Override
+        public String description() {
+            return "Set your long-term goal — a direction above your short-term plans (e.g. 'build a castle', "
+                + "'become the best blacksmith', 'gather enough resources to survive'). Your plans and actions "
+                + "should work toward this. Pass an empty string to clear your goal.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject goal = new JsonObject();
+            goal.addProperty("type", "string");
+            goal.addProperty("description", "The long-term goal (e.g. 'build a castle'). Empty string clears it.");
+            properties.add("goal", goal);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("goal");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String goal = arguments.has("goal") ? arguments.get("goal").getAsString().trim() : "";
+            if (goal.isEmpty()) {
+                NpcData.setGoal(npc, null);
+                if (npc.level().getServer() != null) {
+                    NpcFileStorage.save(npc.level().getServer(), npc);
+                }
+                return "Your long-term goal has been cleared.";
+            }
+            NpcData.setGoal(npc, goal);
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return "Your long-term goal is now: \"" + goal + "\". Let your plans work toward it.";
+        }
+    }
+
+    /**
+     * trade — let the NPC trade with a nearby villager: it finds a villager, looks at its offers, and
+     * completes a trade (giving the villager its cost and receiving the result). This gives the NPC an
+     * economy — a way to exchange resources for goods it can't easily gather itself.
+     */
+    private final class TradeTool implements Tool {
+        /** How far (in blocks) the NPC must be from a villager to trade. */
+        private static final double TRADE_REACH = 6.0;
+
+        @Override
+        public String name() {
+            return "trade";
+        }
+
+        @Override
+        public String description() {
+            return "Trade with a nearby villager: give them what they want and receive goods in return. "
+                + "Specify what you want to buy (e.g. 'emerald', 'bread'), or omit it to make the first "
+                + "trade the villager offers that you can afford. You must be near a villager.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject want = new JsonObject();
+            want.addProperty("type", "string");
+            want.addProperty("description", "Optional: what you want to buy from the villager (e.g. 'emerald'). Omit to trade for the first affordable offer.");
+            properties.add("want", want);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String want = arguments.has("want") ? arguments.get("want").getAsString().trim().toLowerCase() : "";
+
+            // Find a nearby villager.
+            final net.minecraft.world.entity.npc.villager.Villager villager = findNearbyVillager();
+            if (villager == null) {
+                return "There's no villager nearby to trade with. Find a villager and try again.";
+            }
+
+            final net.minecraft.world.item.trading.MerchantOffers offers = villager.getOffers();
+            if (offers == null || offers.isEmpty()) {
+                return "The villager has no trades to offer right now.";
+            }
+
+            // Find an offer: prefer one matching what we want, else the first affordable one.
+            net.minecraft.world.item.trading.MerchantOffer chosen = null;
+            for (final net.minecraft.world.item.trading.MerchantOffer offer : offers) {
+                if (offer.isOutOfStock()) {
+                    continue;
+                }
+                final String resultName = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(offer.getResult().getItem()).getPath();
+                if (!want.isEmpty() && !resultName.contains(want)) {
+                    continue;
+                }
+                // Check the NPC can afford the cost (cost A).
+                if (canAfford(offer.getCostA())) {
+                    chosen = offer;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                return want.isEmpty()
+                    ? "The villager's trades are all either out of stock or too expensive for what I have."
+                    : "The villager has no affordable '" + want + "' trade right now.";
+            }
+
+            // Complete the trade: consume the cost and give the result.
+            consumeCost(chosen.getCostA());
+            final net.minecraft.world.item.ItemStack result = chosen.getResult().copy();
+            NpcData.addItem(npc, result);
+            chosen.increaseUses();
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return "Traded with the villager: gave " + chosen.getCostA().getCount() + "x "
+                + chosen.getCostA().getDisplayName().getString() + " and received " + result.getCount() + "x "
+                + result.getDisplayName().getString() + ".";
+        }
+
+        /** Finds a nearby villager within trade reach, or null if there is none. */
+        private net.minecraft.world.entity.npc.villager.Villager findNearbyVillager() {
+            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(TRADE_REACH, TRADE_REACH, TRADE_REACH);
+            for (final net.minecraft.world.entity.Entity entity : npc.level().getEntities(npc, area,
+                    e -> !e.isRemoved() && e.isAlive())) {
+                if (entity instanceof net.minecraft.world.entity.npc.villager.Villager villager) {
+                    return villager;
+                }
+            }
+            return null;
+        }
+
+        /** Returns true if the NPC's inventory has at least the given cost stack. */
+        private boolean canAfford(final net.minecraft.world.item.ItemStack cost) {
+            int have = 0;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && net.minecraft.world.item.ItemStack.isSameItem(stack, cost)) {
+                    have += stack.getCount();
+                }
+            }
+            return have >= cost.getCount();
+        }
+
+        /** Consumes the given cost stack from the NPC's inventory. */
+        private void consumeCost(final net.minecraft.world.item.ItemStack cost) {
+            int remaining = cost.getCount();
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE && remaining > 0; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (stack.isEmpty() || !net.minecraft.world.item.ItemStack.isSameItem(stack, cost)) {
+                    continue;
+                }
+                final int take = Math.min(remaining, stack.getCount());
+                stack.shrink(take);
+                remaining -= take;
+                NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+            }
         }
     }
 

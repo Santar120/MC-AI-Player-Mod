@@ -238,6 +238,26 @@ public final class NpcAgent {
         }
         sb.append("\n");
 
+        // Mood: a lightweight emotional state derived from the NPC's needs, which colors how it acts
+        // and talks. Let it inform your tone and choices (but it's a feeling, not a command).
+        sb.append("Your mood: you are ").append(NpcData.describeMood(npc)).append(". Let this mood inform ");
+        sb.append("your tone and choices — a joyful you might be playful, a struggling you might be urgent or weary.\n");
+
+        // Long-term goal: a direction above short-term plans. When set, it gives the NPC purpose —
+        // its plans and actions should ladder up toward this goal.
+        final String goal = NpcData.getGoal(npc);
+        if (goal != null) {
+            sb.append("Your long-term goal: ").append(goal)
+                .append(". This is your purpose — let your plans and actions work toward it. When you have no ");
+            sb.append("immediate plan, ask yourself what step moves you toward this goal. You can change your goal ");
+            sb.append("with the set_goal tool if your aspirations evolve.\n");
+        }
+
+        // Skills: proficiency that improves with practice. Higher skills mean the NPC gets better at
+        // that activity over time.
+        sb.append("Your skills: ").append(NpcData.describeSkills(npc))
+            .append(". You get better at things you practice — mining, building, combat, fishing, and crafting.\n");
+
         // Nearby-player awareness, injected directly so the NPC knows when someone is right next to it
         // without having to call look_around/perceive first.
         final java.util.List<String> nearbyPlayers = new java.util.ArrayList<>();
@@ -292,6 +312,10 @@ public final class NpcAgent {
 
         // Time-of-day awareness, so the NPC knows whether it is day or night (e.g. to shelter at night).
         sb.append(describeTimeOfDay()).append("\n");
+
+        // Weather awareness, so the NPC knows if it's raining/storming (e.g. to shelter or avoid
+        // being caught outside in a thunderstorm).
+        sb.append(describeWeather()).append("\n");
         sb.append("\n");
 
         // Behavioral guidance to prevent the runaway-loop / command-abuse issues.
@@ -353,6 +377,20 @@ public final class NpcAgent {
         final String phase = isDay ? "daytime" : "nighttime";
         return String.format("It is currently %s (about %02d:%02d in the day/night cycle).%s",
             phase, hour, minute, isDay ? "" : " Mobs spawn at night — consider sheltering or being careful.");
+    }
+
+    /**
+     * Describes the current weather for the NPC (clear / raining / thundering), so it has weather
+     * awareness — e.g. to know it should shelter from a storm or that rain is coming.
+     */
+    private String describeWeather() {
+        if (npc.level().isThundering()) {
+            return "The weather is a thunderstorm — lightning and heavy rain. Consider sheltering indoors.";
+        }
+        if (npc.level().isRaining()) {
+            return "It's raining outside. You might want to shelter or bring an umbrella-equivalent (you don't have one, so just stay dry if you can).";
+        }
+        return "The weather is clear.";
     }
 
     /**
