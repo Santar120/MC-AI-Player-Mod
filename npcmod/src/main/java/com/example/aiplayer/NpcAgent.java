@@ -156,6 +156,20 @@ public final class NpcAgent {
             messages.add(chatMsg);
         }
 
+        // Recent observations of nearby player actions (observational learning), so the NPC can learn
+        // patterns from what it watches players do (e.g. how they build).
+        final java.util.List<String> observations = NpcManager.getRecentObservations(npc.getUUID());
+        if (!observations.isEmpty()) {
+            final StringBuilder obsSb = new StringBuilder("You've recently observed nearby players doing these things (learn from their patterns):\n");
+            for (final String line : observations) {
+                obsSb.append("- ").append(line).append("\n");
+            }
+            final JsonObject obsMsg = new JsonObject();
+            obsMsg.addProperty("role", "system");
+            obsMsg.addProperty("content", obsSb.toString());
+            messages.add(obsMsg);
+        }
+
         // Continuity summary (the latest non-archived summary message).
         for (final NpcSession msg : session) {
             if (msg.role.equals(NpcSession.ROLE_SUMMARY) && !msg.archived) {
@@ -211,6 +225,19 @@ public final class NpcAgent {
         }
         sb.append("\n");
 
+        // Needs beyond hunger: comfort (restored by sleeping in a bed) and social (restored by being
+        // near other players). Low needs nudge the NPC to address them.
+        final int comfort = NpcData.getComfort(npc);
+        final int social = NpcData.getSocial(npc);
+        sb.append("Your needs: comfort ").append(comfort).append("/20, social ").append(social).append("/20.");
+        if (comfort <= 6) {
+            sb.append(" You're tired — find a bed and use the sleep tool to rest.");
+        }
+        if (social <= 6) {
+            sb.append(" You're feeling lonely — seek out other players or your friends for company.");
+        }
+        sb.append("\n");
+
         // Nearby-player awareness, injected directly so the NPC knows when someone is right next to it
         // without having to call look_around/perceive first.
         final java.util.List<String> nearbyPlayers = new java.util.ArrayList<>();
@@ -224,6 +251,27 @@ public final class NpcAgent {
                 .append(". They are close enough to talk to — acknowledge them and respond to what they say.\n");
         } else {
             sb.append("No players are near you right now.\n");
+        }
+
+        // Nearby AI Players (other NPCs), so they can notice and interact with each other — converse,
+        // trade, or build together. This is the seed of multi-NPC social behavior.
+        final java.util.List<String> nearbyNpcs = new java.util.ArrayList<>();
+        for (final UUID otherUuid : NpcManager.trackedUuids()) {
+            if (otherUuid.equals(npc.getUUID())) {
+                continue; // skip self
+            }
+            for (final net.minecraft.server.level.ServerLevel otherLevel : server.getAllLevels()) {
+                final net.minecraft.world.entity.Entity other = otherLevel.getEntity(otherUuid);
+                if (other instanceof Mannequin && other.distanceTo(npc) < 16) {
+                    final String otherName = other.getCustomName() != null ? other.getCustomName().getString() : "an AI Player";
+                    nearbyNpcs.add(otherName);
+                    break;
+                }
+            }
+        }
+        if (!nearbyNpcs.isEmpty()) {
+            sb.append("Other AI Players near you right now: ").append(String.join(", ", nearbyNpcs))
+                .append(". You can converse with them, trade items, or build together — they are like-minded beings like you.\n");
         }
 
         // Time-of-day awareness, so the NPC knows whether it is day or night (e.g. to shelter at night).

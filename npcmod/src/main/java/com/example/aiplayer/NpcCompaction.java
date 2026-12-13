@@ -54,10 +54,63 @@ public final class NpcCompaction {
     public String sleep() {
         final String summaryResult = runCompactionPass();
         final String tidyResult = runMemoryVerificationPass();
+        final String dreamResult = runDreamPass();
         final StringBuilder report = new StringBuilder();
-        report.append("Slept. ").append(summaryResult).append(" ").append(tidyResult);
+        report.append("Slept. ").append(summaryResult).append(" ").append(tidyResult).append(" ").append(dreamResult);
         LOGGER.info("NPC {} completed a sleep cycle: {}", npc.getUUID(), report);
         return report.toString();
+    }
+
+    /**
+     * The dream pass: while the NPC is asleep, it recalls one of its memories and forms a thought about
+     * it — a small "dream" that makes sleep feel meaningful rather than just a compaction step. The
+     * dream is recorded in the session so the NPC (and nearby players) can see what it dreamed about.
+     */
+    private String runDreamPass() {
+        final List<NpcMemory> memories = NpcMemory.load(server, npc.getUUID());
+        final List<NpcMemory> active = memories.stream()
+            .filter(m -> m.status.equals(NpcMemory.STATUS_ACTIVE))
+            .sorted((a, b) -> Double.compare(b.effectiveRelevance(), a.effectiveRelevance()))
+            .toList();
+        if (active.isEmpty()) {
+            return "It had no memories to dream about.";
+        }
+
+        // Pick the most relevant memory to dream about.
+        final NpcMemory dreamMemory = active.get(0);
+
+        // Ask the LLM to form a short thought/dream about this memory (best-effort; skip if no LLM).
+        String dream = null;
+        if (config.isConfigured()) {
+            try {
+                final List<JsonObject> messages = new ArrayList<>();
+                final JsonObject system = new JsonObject();
+                system.addProperty("role", "system");
+                system.addProperty("content", "You are an AI Player dreaming in your sleep. Reflect on the "
+                    + "memory you were given and form ONE short thought or feeling about it (1-2 sentences), "
+                    + "in first person, as a dream. Be brief and evocative.");
+                messages.add(system);
+                final JsonObject user = new JsonObject();
+                user.addProperty("role", "user");
+                user.addProperty("content", "Your memory: " + dreamMemory.text);
+                messages.add(user);
+
+                final LlmClient.Completion completion = llmClient.chatCompletion(
+                    config.getBaseUrl(), config.getApiKey(), config.getModel(), messages, new JsonArray(), config.getMaxTokens());
+                if (completion.text() != null && !completion.text().trim().isEmpty()) {
+                    dream = completion.text().trim();
+                }
+            } catch (final Exception e) {
+                LOGGER.debug("Dream pass LLM call failed for NPC {}", npc.getUUID(), e);
+            }
+        }
+
+        // Record the dream in the session so it's part of the NPC's history.
+        final String dreamText = dream != null
+            ? "While asleep, I dreamed about: " + dreamMemory.text + ". My thought: " + dream
+            : "While asleep, I dreamed about: " + dreamMemory.text + ".";
+        NpcSession.append(server, npc.getUUID(), new NpcSession(NpcSession.ROLE_ASSISTANT, dreamText));
+        return "It dreamed: \"" + (dream != null ? dream : dreamMemory.text) + "\"";
     }
 
     /**

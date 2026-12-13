@@ -102,13 +102,90 @@ public final class NpcManager {
     private static final Map<UUID, java.util.List<String>> RECENT_CHAT = new ConcurrentHashMap<>();
     private static final int RECENT_CHAT_LIMIT = 10;
 
+    /**
+     * Recent observations each NPC has made of nearby player actions (block breaks/places), keyed by
+     * NPC UUID. This is the seed of observational learning — the NPC records what it sees players do
+     * so the agent can later recall patterns. Each entry is a list of observation strings, most recent
+     * last, capped to a small window.
+     */
+    private static final Map<UUID, java.util.List<String>> RECENT_OBSERVATIONS = new ConcurrentHashMap<>();
+    private static final int RECENT_OBSERVATION_LIMIT = 10;
+
     private NpcManager() {}
 
     public static void register(final FMLJavaModLoadingContext context) {
         TickEvent.ServerTickEvent.Pre.BUS.addListener(NpcManager::onServerTick);
         net.minecraftforge.event.entity.living.LivingDeathEvent.BUS.addListener(NpcManager::onLivingDeath);
+        net.minecraftforge.event.entity.living.LivingHurtEvent.BUS.addListener(NpcManager::onLivingHurt);
         net.minecraftforge.event.ServerChatEvent.BUS.addListener(NpcManager::onServerChat);
+        net.minecraftforge.event.level.BlockEvent.BreakEvent.BUS.addListener(NpcManager::onBlockBreak);
+        net.minecraftforge.event.level.BlockEvent.EntityPlaceEvent.BUS.addListener(NpcManager::onBlockPlace);
         NpcCommand.register(context);
+    }
+
+    /**
+     * Observational learning: when a player breaks a block near an AI Player, the NPC notices and can
+     * remember the pattern (what was broken, where). This is the seed of "watching the player and
+     * learning" — the NPC records observations it can later recall.
+     */
+    private static void onBlockBreak(final net.minecraftforge.event.level.BlockEvent.BreakEvent event) {
+        observePlayerAction(event.getLevel(), event.getPlayer(), event.getPos(), "broke",
+            event.getState().getBlock().getName().getString());
+    }
+
+    /**
+     * Observational learning: when a player places a block near an AI Player, the NPC notices and can
+     * remember the pattern (what was placed, where).
+     */
+    private static void onBlockPlace(final net.minecraftforge.event.level.BlockEvent.EntityPlaceEvent event) {
+        observePlayerAction(event.getLevel(), event.getEntity(), event.getPos(), "placed",
+            event.getState().getBlock().getName().getString());
+    }
+
+    /**
+     * Records a player's block action (break/place) as an observation for any AI Player nearby. The
+     * observation is stored in the NPC's recent-observations window so the agent can recall patterns
+     * (e.g. "the player keeps placing oak_planks near the base").
+     */
+    private static void observePlayerAction(final net.minecraft.world.level.LevelAccessor level, final net.minecraft.world.entity.Entity actor,
+                                            final net.minecraft.core.BlockPos pos, final String verb, final String blockName) {
+        if (actor == null || STATES.isEmpty() || !(level instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        final String actorName = actor.getName() != null ? actor.getName().getString() : "someone";
+        final String observation = actorName + " " + verb + " a " + blockName + " at ("
+            + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ").";
+        for (final UUID uuid : STATES.keySet()) {
+            final Entity entity = serverLevel.getEntity(uuid);
+            if (entity instanceof Mannequin && actor.distanceTo(entity) < 24) {
+                RECENT_OBSERVATIONS.computeIfAbsent(uuid, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
+                final java.util.List<String> observations = RECENT_OBSERVATIONS.get(uuid);
+                observations.add(observation);
+                while (observations.size() > RECENT_OBSERVATION_LIMIT) {
+                    observations.remove(0);
+                }
+                break;
+            }
+        }
+    }
+
+    /**
+     * Reactive emote: when an AI Player takes damage, it flinches (a quick swing + crouch) so nearby
+     * players can see it react to being hurt. This adds non-verbal "aliveness" on top of speech.
+     */
+    private static void onLivingHurt(final net.minecraftforge.event.entity.living.LivingHurtEvent event) {
+        final net.minecraft.world.entity.LivingEntity entity = event.getEntity();
+        if (!(entity instanceof Mannequin mannequin)) {
+            return;
+        }
+        // Only react for tracked AI Players.
+        if (STATES.get(mannequin.getUUID()) == null) {
+            return;
+        }
+        // Flinch: swing the arm and briefly crouch as a reaction to the hit.
+        mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+            net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+        mannequin.setPose(net.minecraft.world.entity.Pose.CROUCHING);
     }
 
     /**
@@ -149,6 +226,11 @@ public final class NpcManager {
     /** Returns the recent chat messages heard by an NPC (most recent last), or an empty list. */
     public static java.util.List<String> getRecentChat(final UUID uuid) {
         return RECENT_CHAT.getOrDefault(uuid, java.util.List.of());
+    }
+
+    /** Returns the recent observations an NPC has made of nearby player actions (most recent last). */
+    public static java.util.List<String> getRecentObservations(final UUID uuid) {
+        return RECENT_OBSERVATIONS.getOrDefault(uuid, java.util.List.of());
     }
 
     /** Clears the recent chat for an NPC (e.g. on removal). */
@@ -419,6 +501,38 @@ public final class NpcManager {
         // Auto-eat the designated food when hunger gets low.
         if (hunger < AUTO_EAT_THRESHOLD && state.tick % 40 == 0) {
             autoEat(mannequin);
+        }
+
+        // Reactive emote: slump (crouch) when very hungry, so nearby players can see it's struggling.
+        if (hunger <= 4 && state.tick % 60 == 0 && mannequin.getPose() != net.minecraft.world.entity.Pose.CROUCHING) {
+            mannequin.setPose(net.minecraft.world.entity.Pose.CROUCHING);
+        }
+
+        // Needs beyond hunger: comfort and social decay slowly over time. Comfort is restored by
+        // sleeping in a bed; social is restored by being near other players (friends especially).
+        if (state.tick % 200 == 0) {
+            int comfort = NpcData.getComfort(mannequin);
+            if (comfort > 0) {
+                NpcData.setComfort(mannequin, comfort - 1);
+            }
+            int social = NpcData.getSocial(mannequin);
+            if (social > 0) {
+                // Being near a player restores social need; otherwise it decays.
+                boolean nearPlayer = false;
+                if (level.getServer() != null) {
+                    for (final net.minecraft.server.level.ServerPlayer player : level.getServer().getPlayerList().getPlayers()) {
+                        if (player.distanceTo(mannequin) < 16) {
+                            nearPlayer = true;
+                            break;
+                        }
+                    }
+                }
+                if (nearPlayer) {
+                    NpcData.setSocial(mannequin, Math.min(20, social + 1));
+                } else {
+                    NpcData.setSocial(mannequin, social - 1);
+                }
+            }
         }
 
         // Pick up nearby items into the NPC's inventory.

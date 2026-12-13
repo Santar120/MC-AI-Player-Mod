@@ -24,6 +24,8 @@ public final class NpcData {
     private static final String TAG_RELATIONSHIPS = "NpcRelationships";
     private static final String TAG_PERSONALITY = "NpcPersonality";
     private static final String TAG_GROW = "NpcGrow";
+    private static final String TAG_COMFORT = "NpcComfort";
+    private static final String TAG_SOCIAL = "NpcSocial";
 
     /** Survival-style inventory size (36 slots, like a player). */
     public static final int INVENTORY_SIZE = 36;
@@ -160,6 +162,32 @@ public final class NpcData {
     public static void setGrow(final Mannequin npc, final boolean grow) {
         final CompoundTag tag = getTag(npc);
         tag.putBoolean(TAG_GROW, grow);
+        setTag(npc, tag);
+    }
+
+    // ---- Needs (comfort & social, beyond hunger) ----
+
+    /** Returns the NPC's comfort need (0-20; higher = more comfortable). Decays over time. */
+    public static int getComfort(final Mannequin npc) {
+        return getTag(npc).getIntOr(TAG_COMFORT, 20);
+    }
+
+    /** Sets the NPC's comfort need. */
+    public static void setComfort(final Mannequin npc, final int comfort) {
+        final CompoundTag tag = getTag(npc);
+        tag.putInt(TAG_COMFORT, Math.max(0, Math.min(20, comfort)));
+        setTag(npc, tag);
+    }
+
+    /** Returns the NPC's social need (0-20; higher = more socially satisfied). Decays over time. */
+    public static int getSocial(final Mannequin npc) {
+        return getTag(npc).getIntOr(TAG_SOCIAL, 20);
+    }
+
+    /** Sets the NPC's social need. */
+    public static void setSocial(final Mannequin npc, final int social) {
+        final CompoundTag tag = getTag(npc);
+        tag.putInt(TAG_SOCIAL, Math.max(0, Math.min(20, social)));
         setTag(npc, tag);
     }
 

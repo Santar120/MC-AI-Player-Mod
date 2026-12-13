@@ -77,6 +77,9 @@ public final class NpcToolRegistry {
         tools.add(new DescribeSelfTool());
         tools.add(new SleepTool());
         tools.add(new SmeltTool());
+        tools.add(new UseItemTool());
+        tools.add(new AnimalTool());
+        tools.add(new LookAimTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -2257,6 +2260,322 @@ public final class NpcToolRegistry {
                 }
             }
             return false;
+        }
+    }
+
+    /**
+     * use_item — let the NPC use the item it's holding on a target block, like a player right-clicks:
+     * fill/empty a bucket (water/lava), light a block with flint & steel, use a potion on something,
+     * etc. Uses the non-player UseOnContext path so it works for the Mannequin (which isn't a Player).
+     * The NPC must be holding the item (equip it first) and target a block in front of it.
+     */
+    private final class UseItemTool implements Tool {
+        /** How far (in blocks) the NPC can reach to use an item on a block. */
+        private static final double REACH = 5.0;
+
+        @Override
+        public String name() {
+            return "use_item";
+        }
+
+        @Override
+        public String description() {
+            return "Use the item you're holding on a block, like a player right-clicks: fill or empty a "
+                + "bucket (water/lava), light a block with flint & steel, use a potion, etc. Equip the item "
+                + "first (use the equip tool), then target a block in front of you (or left/right/up/down).";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject direction = new JsonObject();
+            direction.addProperty("type", "string");
+            final JsonArray dirs = new JsonArray();
+            dirs.add("front");
+            dirs.add("left");
+            dirs.add("right");
+            dirs.add("up");
+            dirs.add("down");
+            direction.add("enum", dirs);
+            direction.addProperty("description", "Which block to use the item on relative to you: front (default), left, right, up, or down.");
+            properties.add("direction", direction);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final net.minecraft.world.item.ItemStack held = npc.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND);
+            if (held.isEmpty()) {
+                return "You're not holding anything. Equip an item first (use the equip tool), then use it.";
+            }
+
+            // Determine the target block (relative to where the NPC faces).
+            final net.minecraft.core.BlockPos feet = npc.blockPosition();
+            final net.minecraft.core.Direction facing = npc.getDirection();
+            final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
+            final net.minecraft.core.BlockPos target = switch (dirArg) {
+                case "left" -> feet.relative(facing.getClockWise());
+                case "right" -> feet.relative(facing.getCounterClockWise());
+                case "up" -> feet.relative(net.minecraft.core.Direction.UP);
+                case "down" -> feet.relative(net.minecraft.core.Direction.DOWN);
+                default -> feet.relative(facing); // front
+            };
+
+            // Reach check.
+            if (target.distToCenterSqr(npc.position()) > REACH * REACH) {
+                return "That block (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ") is too far away. Move closer and try again.";
+            }
+
+            // Build a non-player UseOnContext (the Mannequin isn't a Player) and let the held item use
+            // itself on the target block.
+            final net.minecraft.world.phys.BlockHitResult hitResult = new net.minecraft.world.phys.BlockHitResult(
+                net.minecraft.world.phys.Vec3.atCenterOf(target), facing, target, false);
+            final net.minecraft.world.item.context.UseOnContext context =
+                net.minecraft.world.item.context.UseOnContext.nonPlayer(npc.level(), held, hitResult);
+
+            final net.minecraft.world.InteractionResult result = held.getItem().useOn(context);
+            if (result instanceof net.minecraft.world.InteractionResult.Success) {
+                // Mirror inventory changes (e.g. bucket filled/emptied) to the NPC's persisted inventory.
+                if (npc.level().getServer() != null) {
+                    NpcFileStorage.save(npc.level().getServer(), npc);
+                }
+                return "Used " + held.getDisplayName().getString() + " on the block at ("
+                    + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+            return "Using " + held.getDisplayName().getString() + " on that block didn't do anything (maybe it's not the right item for that block).";
+        }
+    }
+
+    /**
+     * animal — let the NPC interact with animals the way a rancher would: shear a sheep, milk a cow,
+     * tame a wolf, or breed two animals. The NPC targets the nearest (or named) animal within reach and
+     * performs the requested action. This adds an "animal husbandry" slice to the NPC's life.
+     */
+    private final class AnimalTool implements Tool {
+        /** How far (in blocks) the NPC can reach to interact with an animal. */
+        private static final double REACH = 5.0;
+
+        @Override
+        public String name() {
+            return "animal";
+        }
+
+        @Override
+        public String description() {
+            return "Interact with an animal: shear a sheep (get wool), milk a cow, tame a wolf, or breed "
+                + "two animals. Specify the action (shear/milk/tame/breed) and optionally the animal by "
+                + "name; by default it uses the nearest animal within reach.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject action = new JsonObject();
+            action.addProperty("type", "string");
+            final JsonArray actions = new JsonArray();
+            actions.add("shear");
+            actions.add("milk");
+            actions.add("tame");
+            actions.add("breed");
+            action.add("enum", actions);
+            action.addProperty("description", "What to do: shear (wool), milk (cow), tame (wolf), or breed.");
+            properties.add("action", action);
+            final JsonObject animal = new JsonObject();
+            animal.addProperty("type", "string");
+            animal.addProperty("description", "Optional: the name of the animal to interact with. Omit to use the nearest animal within reach.");
+            properties.add("animal", animal);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("action");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String action = arguments.has("action") ? arguments.get("action").getAsString().trim().toLowerCase() : "";
+            final String animalName = arguments.has("animal") ? arguments.get("animal").getAsString().trim() : "";
+            if (action.isEmpty()) {
+                return "Error: 'action' is required (shear, milk, tame, or breed).";
+            }
+
+            final net.minecraft.world.entity.Entity target = findAnimal(animalName);
+            if (target == null) {
+                return animalName.isEmpty()
+                    ? "There are no animals within reach to interact with."
+                    : "I couldn't find an animal named '" + animalName + "' within reach.";
+            }
+
+            final String targetName = target.getName().getString();
+            switch (action) {
+                case "shear" -> {
+                    if (target instanceof net.minecraft.world.entity.Shearable shearable) {
+                        shearable.shear((net.minecraft.server.level.ServerLevel) target.level(),
+                            net.minecraft.sounds.SoundSource.PLAYERS, net.minecraft.world.item.ItemStack.EMPTY);
+                        return "Sheared the " + targetName + " — it dropped some wool.";
+                    }
+                    return "The " + targetName + " can't be sheared.";
+                }
+                case "milk" -> {
+                    if (target instanceof net.minecraft.world.entity.animal.cow.AbstractCow) {
+                        // Milking: give the NPC a milk bucket (simplified — the NPC doesn't hold a bucket
+                        // requirement here; it just receives the milk).
+                        final net.minecraft.world.item.ItemStack milkBucket =
+                            new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.MILK_BUCKET);
+                        NpcData.addItem(npc, milkBucket);
+                        if (npc.level().getServer() != null) {
+                            NpcFileStorage.save(npc.level().getServer(), npc);
+                        }
+                        return "Milked the " + targetName + " — you now have a milk bucket.";
+                    }
+                    return "The " + targetName + " can't be milked (only cows and similar can).";
+                }
+                case "tame" -> {
+                    if (target instanceof net.minecraft.world.entity.TamableAnimal tamable) {
+                        if (tamable.isTame()) {
+                            return "The " + targetName + " is already tamed.";
+                        }
+                        tamable.setTame(true, true);
+                        tamable.setOwner(npc);
+                        return "Tamed the " + targetName + "! It's now your companion.";
+                    }
+                    return "The " + targetName + " can't be tamed (only wolves, cats, and similar can).";
+                }
+                case "breed" -> {
+                    if (target instanceof net.minecraft.world.entity.animal.Animal animal) {
+                        if (animal.isBaby()) {
+                            return "The " + targetName + " is too young to breed.";
+                        }
+                        animal.setInLove(null);
+                        return "The " + targetName + " is now in love — if there's another of its kind nearby, they'll breed.";
+                    }
+                    return "The " + targetName + " can't be bred (it's not an animal that breeds).";
+                }
+                default -> {
+                    return "Error: unknown action '" + action + "'. Use shear, milk, tame, or breed.";
+                }
+            }
+        }
+
+        /** Finds the target animal: a named animal within reach, else the nearest animal within reach. */
+        private net.minecraft.world.entity.Entity findAnimal(final String animalName) {
+            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(REACH, REACH, REACH);
+            net.minecraft.world.entity.Entity best = null;
+            double bestDistSq = Double.MAX_VALUE;
+            for (final net.minecraft.world.entity.Entity entity : npc.level().getEntities(npc, area,
+                    e -> !e.isRemoved() && e.isAlive() && e instanceof net.minecraft.world.entity.animal.Animal)) {
+                if (!animalName.isEmpty()) {
+                    if (entity.getName().getString().toLowerCase().contains(animalName.toLowerCase())) {
+                        return entity;
+                    }
+                } else {
+                    final double distSq = entity.distanceToSqr(npc);
+                    if (distSq < bestDistSq) {
+                        bestDistSq = distSq;
+                        best = entity;
+                    }
+                }
+            }
+            return best;
+        }
+    }
+
+    /**
+     * look_aim — let the NPC turn to look at (or point at) a specific target: an entity by name, or a
+     * block coordinate. This closes the "look at that thing" loop — the NPC can face what it's
+     * describing, aim at a build spot, or stare at a player, instead of only moving/blind-mining.
+     */
+    private final class LookAimTool implements Tool {
+        @Override
+        public String name() {
+            return "look_aim";
+        }
+
+        @Override
+        public String description() {
+            return "Turn to look at (or point at) something: an entity by name (e.g. a player or mob), or "
+                + "a block coordinate (x, y, z). Use this to face what you're describing, aim at a build "
+                + "spot, or look at a nearby creature. Provide either 'target' (entity name) or x/y/z.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject target = new JsonObject();
+            target.addProperty("type", "string");
+            target.addProperty("description", "Optional: the name of an entity to look at (e.g. a player or mob).");
+            properties.add("target", target);
+            final JsonObject x = new JsonObject();
+            x.addProperty("type", "integer");
+            x.addProperty("description", "Optional: X coordinate of a block to look at (use with y and z).");
+            properties.add("x", x);
+            final JsonObject y = new JsonObject();
+            y.addProperty("type", "integer");
+            y.addProperty("description", "Optional: Y coordinate of a block to look at (use with x and z).");
+            properties.add("y", y);
+            final JsonObject z = new JsonObject();
+            z.addProperty("type", "integer");
+            z.addProperty("description", "Optional: Z coordinate of a block to look at (use with x and y).");
+            properties.add("z", z);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final net.minecraft.world.phys.Vec3 lookTarget;
+            final String what;
+
+            if (arguments.has("target") && !arguments.get("target").getAsString().trim().isEmpty()) {
+                // Look at a named entity within a reasonable range.
+                final String targetName = arguments.get("target").getAsString().trim();
+                final net.minecraft.world.entity.Entity found = findEntityByName(targetName);
+                if (found == null) {
+                    return "I couldn't find anything named '" + targetName + "' nearby to look at.";
+                }
+                lookTarget = found.position().add(0, found.getBbHeight() / 2.0, 0);
+                what = found.getName().getString();
+            } else if (arguments.has("x") && arguments.has("y") && arguments.has("z")) {
+                // Look at a block coordinate.
+                final net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(
+                    arguments.get("x").getAsInt(), arguments.get("y").getAsInt(), arguments.get("z").getAsInt());
+                lookTarget = net.minecraft.world.phys.Vec3.atCenterOf(pos);
+                what = "the block at (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ")";
+            } else {
+                return "Error: provide either 'target' (an entity name) or x, y, z (a block coordinate) to look at.";
+            }
+
+            // Turn the NPC's head/body to face the target.
+            npc.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES, lookTarget);
+            return "You are now looking at " + what + ".";
+        }
+
+        /** Finds an entity by name (case-insensitive) within a reasonable range of the NPC. */
+        private net.minecraft.world.entity.Entity findEntityByName(final String name) {
+            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(16.0, 16.0, 16.0);
+            net.minecraft.world.entity.Entity best = null;
+            double bestDistSq = Double.MAX_VALUE;
+            for (final net.minecraft.world.entity.Entity entity : npc.level().getEntities(npc, area,
+                    e -> !e.isRemoved() && e.isAlive())) {
+                if (entity.getName().getString().toLowerCase().contains(name.toLowerCase())) {
+                    final double distSq = entity.distanceToSqr(npc);
+                    if (distSq < bestDistSq) {
+                        bestDistSq = distSq;
+                        best = entity;
+                    }
+                }
+            }
+            return best;
         }
     }
 
