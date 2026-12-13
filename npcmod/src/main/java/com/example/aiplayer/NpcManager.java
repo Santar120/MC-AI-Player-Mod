@@ -182,6 +182,9 @@ public final class NpcManager {
         NpcData.setHunger(mannequin, 20);
         NpcData.setSpawnPoint(mannequin, mannequin.blockPosition());
 
+        // Give the NPC a basic starter kit so it isn't at ground zero (wooden tools + a few apples).
+        giveStarterKit(mannequin);
+
         // Mirror the initial state to the readable JSON folder (AI-player/<uuid>/data.json).
         if (level.getServer() != null) {
             NpcFileStorage.save(level.getServer(), mannequin);
@@ -190,6 +193,25 @@ public final class NpcManager {
         // Force-load a radius of chunks around the NPC so it stays active.
         loadChunksForNpc(level, mannequin);
         return mannequin;
+    }
+
+    /**
+     * Gives a newly-spawned NPC a basic starter kit so it isn't at ground zero: a set of wooden
+     * tools and a few apples. Items are added to the NPC's persisted inventory.
+     */
+    private static void giveStarterKit(final Mannequin mannequin) {
+        final net.minecraft.world.item.Item[] starterItems = {
+            net.minecraft.world.item.Items.WOODEN_SWORD,
+            net.minecraft.world.item.Items.WOODEN_PICKAXE,
+            net.minecraft.world.item.Items.WOODEN_AXE,
+            net.minecraft.world.item.Items.WOODEN_SHOVEL,
+            net.minecraft.world.item.Items.WOODEN_HOE
+        };
+        for (final net.minecraft.world.item.Item item : starterItems) {
+            NpcData.addItem(mannequin, new ItemStack(item));
+        }
+        // A few apples for food.
+        NpcData.addItem(mannequin, new ItemStack(net.minecraft.world.item.Items.APPLE, 5));
     }
 
     public static NpcState getState(final UUID uuid) {
@@ -249,8 +271,54 @@ public final class NpcManager {
         });
     }
 
+    /**
+     * Re-registers any AI Player entity that exists in a loaded level but is missing from the
+     * in-memory {@code STATES} map. This is needed after a world reload: the Mannequins are loaded
+     * back from disk (with their CUSTOM_DATA intact), but {@code STATES} is not persisted, so
+     * without this scan the NPCs would be invisible to {@code /ai-player list} and could not have
+     * autonomy enabled. Runs at most once every {@code RESCAN_INTERVAL} ticks to stay cheap.
+     */
+    private static int rescanTickCounter = 0;
+    private static final int RESCAN_INTERVAL = 100;
+
+    private static void rescanForUntrackedNpcs(final net.minecraft.server.MinecraftServer server) {
+        if (++rescanTickCounter < RESCAN_INTERVAL) {
+            return;
+        }
+        rescanTickCounter = 0;
+
+        for (final ServerLevel level : server.getAllLevels()) {
+            for (final Entity entity : level.getAllEntities()) {
+                if (!(entity instanceof Mannequin mannequin)) {
+                    continue;
+                }
+                if (STATES.containsKey(mannequin.getUUID())) {
+                    continue; // Already tracked.
+                }
+                if (!NpcData.isNpcEntity(mannequin)) {
+                    continue; // Not one of our NPCs (e.g. a vanilla mannequin).
+                }
+
+                // Rebuild a fresh state for this NPC. Autonomy is NOT restored automatically (it is
+                // a per-session toggle); the player can re-enable it with /ai-player enable-autonomy.
+                final NpcState state = new NpcState();
+                state.anchor = mannequin.position();
+                STATES.put(mannequin.getUUID(), state);
+
+                // Re-apply the chunk force-load ticket so the NPC's chunks stay loaded.
+                loadChunksForNpc(level, mannequin);
+            }
+        }
+    }
+
     @SubscribeEvent
     static void onServerTick(final TickEvent.ServerTickEvent.Pre event) {
+        // Periodically re-scan for AI Player entities that exist in the world but aren't in our
+        // in-memory state map. This happens after a world reload: the Mannequins are loaded back
+        // from disk, but STATES (which is not persisted) is empty, so without this scan the NPCs
+        // would be invisible to /ai-player list and couldn't have autonomy enabled.
+        rescanForUntrackedNpcs(event.server());
+
         if (STATES.isEmpty()) {
             return;
         }
@@ -400,9 +468,6 @@ public final class NpcManager {
         NpcData.setHunger(mannequin, Math.min(20, currentHunger + nutrition));
         foodStack.shrink(1);
         NpcData.setItem(mannequin, foodSlot, foodStack);
-
-        // Hold the food in the NPC's main hand for visual feedback.
-        mannequin.setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, foodStack.copyWithCount(1));
 
         // Mirror to the readable JSON folder.
         if (mannequin.level().getServer() != null) {

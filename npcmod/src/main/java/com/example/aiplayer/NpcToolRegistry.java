@@ -731,9 +731,6 @@ public final class NpcToolRegistry {
             foodStack.shrink(1);
             NpcData.setItem(npc, foodSlot, foodStack);
 
-            // Hold the food in the NPC's main hand briefly for visual feedback.
-            npc.setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, foodStack.copyWithCount(1));
-
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }

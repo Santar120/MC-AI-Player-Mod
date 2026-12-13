@@ -33,6 +33,16 @@ public final class NpcData {
         return customData != null ? customData.copyTag() : new CompoundTag();
     }
 
+    /**
+     * Returns true if this Mannequin is a tracked AI Player — i.e. its CUSTOM_DATA carries one of
+     * our NPC markers. Used to re-register NPCs after a world reload (when the in-memory state map
+     * is empty but the entities were loaded back from disk).
+     */
+    public static boolean isNpcEntity(final Mannequin npc) {
+        final CompoundTag tag = getTag(npc);
+        return tag.contains(TAG_HUNGER) || tag.contains(TAG_SPAWN_X) || tag.contains(TAG_INVENTORY);
+    }
+
     /** Writes the given tag back onto the NPC's CUSTOM_DATA component. */
     public static void setTag(final Mannequin npc, final CompoundTag tag) {
         npc.setComponent(DataComponents.CUSTOM_DATA, CustomData.of(tag));
