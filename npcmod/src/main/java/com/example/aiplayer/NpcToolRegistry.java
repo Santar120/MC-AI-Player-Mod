@@ -76,6 +76,7 @@ public final class NpcToolRegistry {
         tools.add(new EmoteTool());
         tools.add(new DescribeSelfTool());
         tools.add(new SleepTool());
+        tools.add(new SmeltTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -2132,6 +2133,130 @@ public final class NpcToolRegistry {
                 }
             }
             return null;
+        }
+    }
+
+    /**
+     * smelt — let the NPC smelt an item using a furnace (e.g. raw iron into iron ingots, sand into
+     * glass, raw food into cooked food). Like the crafting table, this requires the NPC to be near a
+     * furnace. It finds a smelting recipe matching an item in the NPC's inventory, consumes the input,
+     * and adds the result.
+     */
+    private final class SmeltTool implements Tool {
+        /** How far (in blocks) the NPC must be from a furnace to use it. */
+        private static final double FURNACE_REACH = 5.0;
+
+        @Override
+        public String name() {
+            return "smelt";
+        }
+
+        @Override
+        public String description() {
+            return "Smelt an item using a furnace — e.g. raw_iron into iron_ingot, sand into glass, or "
+                + "raw beef into cooked_beef. You MUST be standing near a furnace (within a few blocks), "
+                + "just like a player must be at a furnace. Describe what you want to smelt (e.g. "
+                + "'iron_ingot', 'glass', 'cooked_beef').";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject item = new JsonObject();
+            item.addProperty("type", "string");
+            item.addProperty("description", "What you want to smelt (e.g. 'iron_ingot', 'glass', 'cooked_beef').");
+            properties.add("item", item);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("item");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String wanted = arguments.has("item") ? arguments.get("item").getAsString().trim().toLowerCase() : "";
+            if (wanted.isEmpty()) {
+                return "Error: 'item' is required (what do you want to smelt?).";
+            }
+
+            // Require a furnace nearby (like a player must be at a furnace).
+            if (!isNearFurnace()) {
+                return "There's no furnace nearby. Walk up to a furnace (within a few blocks) and try "
+                    + "again — smelting needs a furnace, like the crafting table needs a table.";
+            }
+
+            // Resolve the desired result item.
+            final net.minecraft.resources.Identifier resultId = net.minecraft.resources.Identifier.tryParse("minecraft:" + wanted);
+            if (resultId == null) {
+                return "Error: I don't recognize the item '" + wanted + "'.";
+            }
+            final net.minecraft.world.item.Item resultItem = net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(resultId);
+            if (resultItem == null) {
+                return "Error: couldn't find an item named '" + wanted + "'.";
+            }
+
+            final net.minecraft.server.MinecraftServer server = npc.level().getServer();
+            if (server == null) {
+                return "Error: smelting is only available on a server.";
+            }
+            final net.minecraft.world.item.crafting.RecipeManager recipes = server.getRecipeManager();
+
+            // Search smelting recipes for one that produces the desired item from something in the
+            // NPC's inventory. Smelting takes a single input item.
+            for (final net.minecraft.world.item.crafting.RecipeHolder<?> holder : recipes.getRecipes()) {
+                if (!(holder.value() instanceof net.minecraft.world.item.crafting.AbstractCookingRecipe recipe)) {
+                    continue;
+                }
+                // Check the result matches what we want.
+                final net.minecraft.world.item.ItemStack result = recipe.assemble(
+                    new net.minecraft.world.item.crafting.SingleRecipeInput(net.minecraft.world.item.ItemStack.EMPTY));
+                if (result.isEmpty() || !result.is(resultItem)) {
+                    continue;
+                }
+                // Check the NPC has the required input item.
+                final net.minecraft.world.item.crafting.Ingredient input = recipe.input();
+                for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                    final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                    if (stack.isEmpty() || !input.test(stack)) {
+                        continue;
+                    }
+                    // Consume one input and add the result.
+                    stack.shrink(1);
+                    NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+                    NpcData.addItem(npc, result.copy());
+                    if (npc.level().getServer() != null) {
+                        NpcFileStorage.save(npc.level().getServer(), npc);
+                    }
+                    return "Smelted " + result.getCount() + "x " + result.getDisplayName().getString() + " (at the furnace).";
+                }
+            }
+
+            return "I couldn't smelt '" + wanted + "' — either there's no smelting recipe for it, or I "
+                + "don't have the right input in my inventory. Check what you have with perceive.";
+        }
+
+        /** Returns true if there's a furnace within reach of the NPC. */
+        private boolean isNearFurnace() {
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            final int radius = (int) Math.ceil(FURNACE_REACH);
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                        final net.minecraft.world.level.block.state.BlockState state = npc.level().getBlockState(pos);
+                        if (state.is(net.minecraft.world.level.block.Blocks.FURNACE)
+                            || state.is(net.minecraft.world.level.block.Blocks.BLAST_FURNACE)
+                            || state.is(net.minecraft.world.level.block.Blocks.SMOKER)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
     }
 
