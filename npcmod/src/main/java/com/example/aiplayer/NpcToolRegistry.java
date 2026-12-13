@@ -347,7 +347,7 @@ public final class NpcToolRegistry {
             sb.append("Nearby players: ");
             int playerCount = 0;
             for (final ServerPlayer player : server.getPlayerList().getPlayers()) {
-                if (player.distanceTo(npc) < 16) {
+                if (player.distanceTo(npc) < 32) {
                     sb.append(player.getGameProfile().name()).append(" ");
                     playerCount++;
                 }
@@ -414,28 +414,43 @@ public final class NpcToolRegistry {
             final net.minecraft.core.BlockPos below = feet.below();
             sb.append("You stand on: ").append(describeBlock(level.getBlockState(below))).append(".%n");
 
-            // The blocks directly in front of the NPC (at foot and eye level), a few steps ahead.
+            // Raycast in front of the NPC until it hits a solid wall (or up to 8 chunks = 128 blocks),
+            // so it can see far down open space (spot trees/resources at a distance) but stops at walls.
+            // Reports the notable blocks it sees along the way.
             sb.append("In front of you: ");
             boolean foundAnything = false;
-            for (int dist = 1; dist <= 4; dist++) {
+            int reported = 0;
+            final int maxViewDistance = 128; // 8 chunks
+            boolean hitWall = false;
+            for (int dist = 1; dist <= maxViewDistance; dist++) {
                 final net.minecraft.core.BlockPos front = feet.relative(facing, dist);
                 final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(front);
                 if (!state.isAir()) {
-                    sb.append(describeBlock(state)).append(" at distance ").append(dist).append("; ");
-                    foundAnything = true;
+                    // A solid block: report it (up to a few), and if it's a full/cube block, treat it as
+                    // a wall that blocks further vision.
+                    if (reported < 6) {
+                        sb.append(describeBlock(state)).append(" at distance ").append(dist).append("; ");
+                        foundAnything = true;
+                        reported++;
+                    }
+                    // Most solid blocks block vision; leaves/grass/fences etc. are see-through-ish, but
+                    // for simplicity any solid block stops the raycast (a wall).
+                    hitWall = true;
+                    break;
                 }
             }
             if (!foundAnything) {
-                sb.append("nothing solid nearby; ");
+                sb.append(hitWall ? "a wall right in front of you; " : "nothing solid in view ahead (open space up to 8 chunks); ");
             }
             sb.append("%n");
 
-            // Nearby entities (excluding the NPC itself).
+            // Nearby entities (excluding the NPC itself), scanned a wide radius so it can spot players,
+            // mobs, and other AI at a distance.
             sb.append("Nearby entities: ");
             int entityCount = 0;
-            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(8.0, 4.0, 8.0);
+            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(24.0, 12.0, 24.0);
             for (final net.minecraft.world.entity.Entity entity : level.getEntities(npc, area, e -> !e.isRemoved() && e.isAlive())) {
-                if (entityCount >= 8) {
+                if (entityCount >= 12) {
                     sb.append("...");
                     break;
                 }
