@@ -66,11 +66,12 @@ public final class NpcManager {
     public static final int AUTO_EAT_THRESHOLD = 10;
 
     /**
-     * Ticks between autonomous agent turns (100 ticks = 5 seconds). Now that the NPC has persistent
-     * plan-and-execute, it can take turns more freely and layer its plan across turns, so the old
-     * slow 30s brake is no longer needed. Still bounded so it doesn't spin in a tight loop.
+     * Minimum ticks between autonomous agent turns (40 ticks = 2 seconds). The NPC now runs in a
+     * continuous "mental state": as soon as one turn finishes, the next one starts after this short
+     * cooldown, rather than waiting on a fixed long timer. The cooldown just prevents hammering the
+     * LLM every single tick; the real pacing comes from the LLM's own latency plus this floor.
      */
-    public static final int AUTONOMY_TURN_INTERVAL = 100;
+    public static final int AUTONOMY_TURN_INTERVAL = 40;
 
     private static final Map<UUID, NpcState> STATES = new ConcurrentHashMap<>();
 
