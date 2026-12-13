@@ -65,8 +65,12 @@ public final class NpcManager {
     /** Hunger level (0-20) below which an NPC auto-eats its designated food. */
     public static final int AUTO_EAT_THRESHOLD = 10;
 
-    /** Ticks between autonomous agent turns (600 ticks = 30 seconds), so the NPC doesn't act too fast. */
-    public static final int AUTONOMY_TURN_INTERVAL = 600;
+    /**
+     * Ticks between autonomous agent turns (100 ticks = 5 seconds). Now that the NPC has persistent
+     * plan-and-execute, it can take turns more freely and layer its plan across turns, so the old
+     * slow 30s brake is no longer needed. Still bounded so it doesn't spin in a tight loop.
+     */
+    public static final int AUTONOMY_TURN_INTERVAL = 100;
 
     private static final Map<UUID, NpcState> STATES = new ConcurrentHashMap<>();
 

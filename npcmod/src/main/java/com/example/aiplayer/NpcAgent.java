@@ -212,12 +212,15 @@ public final class NpcAgent {
         } else {
             sb.append("No players are near you right now.\n");
         }
+
+        // Time-of-day awareness, so the NPC knows whether it is day or night (e.g. to shelter at night).
+        sb.append(describeTimeOfDay()).append("\n");
         sb.append("\n");
 
         // Behavioral guidance to prevent the runaway-loop / command-abuse issues.
         sb.append("Important rules:\n");
         sb.append("- Do NOT repeat the same action or message you already did recently. If you already said hello, do not say it again. Vary your behavior.\n");
-        sb.append("- You only get ONE turn every 30 seconds. Make it count: pick ONE concrete action, not a burst of many.\n");
+        sb.append("- You get a turn every few seconds. You can chain several tool-steps within a turn, and your plan persists across turns — so work through your plan step by step rather than restarting it.\n");
         sb.append("- run_command is BLOCKED for server-changing commands (time, weather, give, tp, summon, kill, setblock, fill). It only works for inspecting your own state, e.g. 'data get entity @s Inventory'. Use mine_block/place_block/eat/say for actions.\n");
         sb.append("- To build, you must first GATHER materials (mine wood, collect blocks). Do not expect items to appear out of nowhere.\n");
         sb.append("- When hungry, EAT food you already have (use the eat tool) instead of asking others for it.\n");
@@ -254,6 +257,22 @@ public final class NpcAgent {
         }
 
         return sb.toString();
+    }
+
+    /**
+     * Describes the current time of day for the NPC (day/night and an approximate clock), so it has
+     * time awareness — e.g. to know it should shelter or gather before nightfall. The vanilla day
+     * cycle is 24000 ticks: 0-12000 is day, 12000-24000 is night.
+     */
+    private String describeTimeOfDay() {
+        final long dayTime = npc.level().getOverworldClockTime() % 24000L;
+        final boolean isDay = dayTime < 12000L;
+        // Map the 24000-tick cycle onto a 24-hour clock for a human-readable time.
+        final int hour = (int) ((dayTime * 24L) / 24000L);
+        final int minute = (int) (((dayTime * 24L * 60L) / 24000L) % 60L);
+        final String phase = isDay ? "daytime" : "nighttime";
+        return String.format("It is currently %s (about %02d:%02d in the day/night cycle).%s",
+            phase, hour, minute, isDay ? "" : " Mobs spawn at night — consider sheltering or being careful.");
     }
 
     /**
