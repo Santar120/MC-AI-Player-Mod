@@ -51,6 +51,21 @@ public final class NpcCommand {
                         .then(Commands.argument("behavior", StringArgument.word()).executes(NpcCommand::setBehavior)))
             )
             .then(
+                Commands.literal("setfriend")
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::setFriend)))
+            )
+            .then(
+                Commands.literal("setenemy")
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::setEnemy)))
+            )
+            .then(
+                Commands.literal("follow")
+                    .then(Commands.argument("target", StringArgument.word())
+                        .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::follow)))
+            )
+            .then(
                 Commands.literal("setradius")
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("radius", IntegerArgument.integer(1, 64)).executes(NpcCommand::setRadius)))
@@ -155,6 +170,54 @@ public final class NpcCommand {
         state.behavior = NpcManager.Behavior.byName(behaviorName);
         final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
         source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' behavior set to " + state.behavior.name()), true);
+        return 1;
+    }
+
+    /** Marks a player as a friend of the targeted AI Player. */
+    private static int setFriend(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final String playerName = StringArgument.getString(ctx, "player");
+        NpcData.setRelationship(mannequin, playerName, NpcData.RELATION_FRIEND);
+        NpcFileStorage.save(source.getServer(), mannequin);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' now considers '" + playerName + "' a friend."), true);
+        return 1;
+    }
+
+    /** Marks a player as an enemy of the targeted AI Player (it will defend itself against them). */
+    private static int setEnemy(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final String playerName = StringArgument.getString(ctx, "player");
+        NpcData.setRelationship(mannequin, playerName, NpcData.RELATION_ENEMY);
+        NpcFileStorage.save(source.getServer(), mannequin);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' now considers '" + playerName + "' an enemy."), true);
+        return 1;
+    }
+
+    /** Makes the targeted AI Player follow a player. */
+    private static int follow(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = requireNpcByTarget(source, target);
+        final String playerName = StringArgument.getString(ctx, "player");
+        // Resolve the player to a UUID.
+        final net.minecraft.server.level.ServerPlayer player = source.getServer().getPlayerList().getPlayerByName(playerName);
+        if (player == null) {
+            throw new SimpleCommandExceptionType(Component.literal("No online player named '" + playerName + "'")).create();
+        }
+        final NpcManager.NpcState state = NpcManager.getState(mannequin.getUUID());
+        state.followTarget = player.getUUID();
+        state.behavior = NpcManager.Behavior.FOLLOW;
+        // Also mark them a friend so the NPC is inclined to stay close.
+        NpcData.setRelationship(mannequin, playerName, NpcData.RELATION_FRIEND);
+        NpcFileStorage.save(source.getServer(), mannequin);
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : target;
+        source.sendSuccess(() -> Component.literal("AI Player '" + npcName + "' is now following '" + playerName + "'."), true);
         return 1;
     }
 

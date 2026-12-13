@@ -21,6 +21,7 @@ public final class NpcData {
     private static final String TAG_INVENTORY = "NpcInventory";
     private static final String TAG_FOOD_ITEM = "NpcFoodItem";
     private static final String TAG_EXHAUSTION = "NpcExhaustion";
+    private static final String TAG_RELATIONSHIPS = "NpcRelationships";
 
     /** Survival-style inventory size (36 slots, like a player). */
     public static final int INVENTORY_SIZE = 36;
@@ -90,6 +91,47 @@ public final class NpcData {
             setHunger(npc, hunger);
         }
         return hunger;
+    }
+
+    // ---- Relationships (per-player friend/neutral/enemy) ----
+
+    /** Relationship states an NPC can hold toward a player. */
+    public static final String RELATION_FRIEND = "friend";
+    public static final String RELATION_NEUTRAL = "neutral";
+    public static final String RELATION_ENEMY = "enemy";
+
+    /**
+     * Returns the NPC's relationship toward the given player name ("friend", "neutral", or "enemy").
+     * Defaults to "neutral" if no relationship has been recorded.
+     */
+    public static String getRelationship(final Mannequin npc, final String playerName) {
+        final ListTag relationships = getTag(npc).getListOrEmpty(TAG_RELATIONSHIPS);
+        for (final Tag entry : relationships) {
+            if (entry instanceof CompoundTag compound
+                && playerName.equalsIgnoreCase(compound.getStringOr("player", ""))) {
+                return compound.getStringOr("relation", RELATION_NEUTRAL);
+            }
+        }
+        return RELATION_NEUTRAL;
+    }
+
+    /** Sets the NPC's relationship toward the given player name. */
+    public static void setRelationship(final Mannequin npc, final String playerName, final String relation) {
+        final CompoundTag tag = getTag(npc);
+        ListTag relationships = tag.getListOrEmpty(TAG_RELATIONSHIPS);
+        // Remove any existing entry for this player.
+        for (int i = relationships.size() - 1; i >= 0; i--) {
+            if (relationships.get(i) instanceof CompoundTag compound
+                && playerName.equalsIgnoreCase(compound.getStringOr("player", ""))) {
+                relationships.remove(i);
+            }
+        }
+        final CompoundTag entry = new CompoundTag();
+        entry.putString("player", playerName);
+        entry.putString("relation", relation);
+        relationships.add(entry);
+        tag.put(TAG_RELATIONSHIPS, relationships);
+        setTag(npc, tag);
     }
 
     // ---- Designated food item ----

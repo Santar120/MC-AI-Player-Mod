@@ -33,7 +33,8 @@ public final class NpcManager {
     public enum Behavior {
         IDLE,
         JUMP_IN_CIRCLES,
-        WANDER;
+        WANDER,
+        FOLLOW;
 
         public static Behavior byName(final String name) {
             for (final Behavior behavior : values()) {
@@ -65,6 +66,10 @@ public final class NpcManager {
         public int walkStepsRemaining = 0;
         /** Ticks since the last walk step (used to pace walking one step per few ticks). */
         public int walkTickCounter = 0;
+
+        // ---- Relationships / following ----
+        /** The player UUID this NPC is following (set by the follow behavior or a friend relationship). */
+        public UUID followTarget;
     }
 
     /** Number of chunks (radius) to force-load around each NPC. */
@@ -359,9 +364,12 @@ public final class NpcManager {
                 // Progress any in-progress smooth walk (set by the move tool) one step per few ticks,
                 // so the NPC visibly strides instead of snapping in a single tick.
                 tickSmoothWalk(mannequin, state);
+                // Relationships: follow friends, and defend against enemies/attacks.
+                tickRelationships(mannequin, state, level);
                 switch (state.behavior) {
                     case JUMP_IN_CIRCLES -> tickJumpInCircles(mannequin, state);
                     case WANDER -> tickWander(mannequin, state);
+                    case FOLLOW -> tickFollow(mannequin, state, level);
                     default -> {}
                 }
             }
@@ -652,6 +660,75 @@ public final class NpcManager {
             state.walkTarget = null;
             mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
         }
+    }
+
+    /**
+     * Relationship-driven behavior: if the NPC is following a friend, keep walking toward them; and
+     * if a player the NPC considers an enemy is nearby and attacking, defend itself. This is the
+     * "social" half of coming alive — the NPC forms attachments and protects them.
+     */
+    private static void tickRelationships(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        // Self-protection: if the NPC is being attacked by a player it considers an enemy, hit back.
+        if (state.tick % 20 == 0) {
+            final net.minecraft.world.entity.LivingEntity attacker = findAttacker(mannequin);
+            if (attacker != null) {
+                final String attackerName = attacker.getName().getString();
+                if (NpcData.getRelationship(mannequin, attackerName).equals(NpcData.RELATION_ENEMY)) {
+                    // Defend: attack the enemy.
+                    attacker.hurt(mannequin.damageSources().mobAttack(mannequin), 4.0F);
+                    attacker.knockback(0.4, mannequin.getX() - attacker.getX(), mannequin.getZ() - attacker.getZ(),
+                        mannequin.damageSources().mobAttack(mannequin), 4.0F, false);
+                }
+            }
+        }
+    }
+
+    /**
+     * FOLLOW behavior: walk toward the follow target (a player) if they're nearby, keeping a small
+     * distance. Used when the NPC is told to follow a friend.
+     */
+    private static void tickFollow(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        if (state.followTarget == null) {
+            return;
+        }
+        final net.minecraft.world.entity.Entity target = level.getEntity(state.followTarget);
+        if (!(target instanceof net.minecraft.world.entity.player.Player player)) {
+            // Target gone (logged out / dead): stop following.
+            state.followTarget = null;
+            return;
+        }
+        final double distance = mannequin.distanceTo(player);
+        // Keep a few blocks' distance; walk toward the player if too far.
+        if (distance > 4.0) {
+            final double dx = player.getX() - mannequin.getX();
+            final double dz = player.getZ() - mannequin.getZ();
+            final double len = Math.sqrt(dx * dx + dz * dz);
+            if (len > 0.001) {
+                final double speed = 0.25;
+                mannequin.setDeltaMovement((dx / len) * speed, mannequin.getDeltaMovement().y, (dz / len) * speed);
+                final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
+                mannequin.setYRot(yaw);
+                mannequin.setYBodyRot(yaw);
+                mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
+                NpcData.addExhaustion(mannequin, 0.005F);
+            }
+        }
+    }
+
+    /**
+     * Finds the entity that most recently hurt this NPC (its current attacker), if any. Used for
+     * self-protection against enemies. Prefers a player attacker, then a mob attacker.
+     */
+    private static net.minecraft.world.entity.LivingEntity findAttacker(final Mannequin mannequin) {
+        final net.minecraft.world.entity.player.Player lastPlayer = mannequin.getLastHurtByPlayer();
+        if (lastPlayer != null && mannequin.getLastHurtByPlayerMemoryTime() > 0) {
+            return lastPlayer;
+        }
+        final net.minecraft.world.entity.LivingEntity lastMob = mannequin.getLastHurtByMob();
+        if (lastMob != null && mannequin.getLastHurtByMobTimestamp() > 0) {
+            return lastMob;
+        }
+        return null;
     }
 
     // ---- Autonomy (LLM-driven) ----
