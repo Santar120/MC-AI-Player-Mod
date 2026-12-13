@@ -69,6 +69,7 @@ public final class NpcToolRegistry {
         tools.add(new GatherTool());
         tools.add(new AttackTool());
         tools.add(new CraftTool());
+        tools.add(new CraftTableTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -1082,10 +1083,11 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Craft an item from resources you have, using vanilla recipes. Describe what you want "
-                + "to make (e.g. 'oak_planks' from logs, 'stick' from planks, 'wooden_pickaxe'). The tool "
-                + "finds a matching recipe, consumes the ingredients from your inventory, and gives you "
-                + "the result. Works like a crafting grid (2x2 or 3x3).";
+            return "Craft an item from resources you have, using your OWN inventory's 2x2 crafting grid "
+                + "(no crafting table needed). Describe what you want to make (e.g. 'oak_planks' from "
+                + "logs, 'stick' from planks). The tool finds a matching recipe, consumes the ingredients "
+                + "from your inventory, and gives you the result. For bigger 3x3 recipes (like tools), "
+                + "use craft_table while standing near a crafting table.";
         }
 
         @Override
@@ -1138,29 +1140,30 @@ public final class NpcToolRegistry {
                 }
             }
 
-            // Try every crafting recipe at both grid sizes; build candidate grids from the NPC's items.
-            for (final int gridSize : new int[] {2, 3}) {
-                for (final net.minecraft.world.item.crafting.RecipeHolder<?> holder : recipes.getRecipes()) {
-                    if (!(holder.value() instanceof net.minecraft.world.item.crafting.CraftingRecipe recipe)) {
-                        continue;
+            // Inventory crafting uses the 2x2 grid only (like a player's own inventory). Bigger 3x3
+            // recipes require a crafting table — use the craft_table tool for those.
+            final int gridSize = 2;
+            for (final net.minecraft.world.item.crafting.RecipeHolder<?> holder : recipes.getRecipes()) {
+                if (!(holder.value() instanceof net.minecraft.world.item.crafting.CraftingRecipe recipe)) {
+                    continue;
+                }
+                final java.util.List<net.minecraft.world.item.ItemStack> grid =
+                    findMatchingGrid(recipe, inventoryItems, gridSize, resultItem);
+                if (grid != null) {
+                    consumeGridItems(recipe, grid, inventoryItems);
+                    final net.minecraft.world.item.ItemStack result = recipe.assemble(
+                        net.minecraft.world.item.crafting.CraftingInput.of(gridSize, gridSize, grid));
+                    NpcData.addItem(npc, result);
+                    if (npc.level().getServer() != null) {
+                        NpcFileStorage.save(npc.level().getServer(), npc);
                     }
-                    final java.util.List<net.minecraft.world.item.ItemStack> grid =
-                        findMatchingGrid(recipe, inventoryItems, gridSize, resultItem);
-                    if (grid != null) {
-                        consumeGridItems(recipe, grid, inventoryItems);
-                        final net.minecraft.world.item.ItemStack result = recipe.assemble(
-                            net.minecraft.world.item.crafting.CraftingInput.of(gridSize, gridSize, grid));
-                        NpcData.addItem(npc, result);
-                        if (npc.level().getServer() != null) {
-                            NpcFileStorage.save(npc.level().getServer(), npc);
-                        }
-                        return "Crafted " + result.getCount() + "x " + result.getDisplayName().getString() + ".";
-                    }
+                    return "Crafted " + result.getCount() + "x " + result.getDisplayName().getString() + " (2x2 inventory crafting).";
                 }
             }
 
-            return "I couldn't craft '" + wanted + "' — either there's no recipe for it, or I don't have the "
-                + "right ingredients in my inventory. Check what you have with perceive.";
+            return "I couldn't craft '" + wanted + "' with my 2x2 inventory grid — either there's no 2x2 "
+                + "recipe for it, or I don't have the ingredients. If it's a bigger 3x3 recipe (like a "
+                + "tool), stand near a crafting table and use craft_table instead.";
         }
 
         /**
@@ -1251,6 +1254,243 @@ public final class NpcToolRegistry {
 
         /** Removes one item of the given type from the NPC's inventory, if present. */
         private void consumeOne(final net.minecraft.world.item.Item item) {
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && stack.getItem() == item) {
+                    stack.shrink(1);
+                    NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * craft_table — craft using a crafting table's 3x3 grid. Unlike the inventory's 2x2 craft tool,
+     * this requires the NPC to be standing near a crafting table (like a player must be at a table
+     * for 3x3 recipes such as tools). It searches 3x3 recipes against the NPC's inventory and consumes
+     * the ingredients on success.
+     */
+    private final class CraftTableTool implements Tool {
+        /** How far (in blocks) the NPC must be from a crafting table to use it. */
+        private static final double TABLE_REACH = 5.0;
+
+        @Override
+        public String name() {
+            return "craft_table";
+        }
+
+        @Override
+        public String description() {
+            return "Craft using a crafting table's 3x3 grid — for bigger recipes like tools (e.g. "
+                + "'wooden_pickaxe', 'stone_sword'). You MUST be standing near a crafting table (within "
+                + "a few blocks), just like a player must be at a table. Describe what you want to make.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject item = new JsonObject();
+            item.addProperty("type", "string");
+            item.addProperty("description", "What you want to craft (e.g. 'wooden_pickaxe', 'stone_sword').");
+            properties.add("item", item);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("item");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String wanted = arguments.has("item") ? arguments.get("item").getAsString().trim().toLowerCase() : "";
+            if (wanted.isEmpty()) {
+                return "Error: 'item' is required (what do you want to craft?).";
+            }
+
+            // Require a crafting table nearby (like a player must be at a table for 3x3 recipes).
+            if (!isNearCraftingTable()) {
+                return "There's no crafting table nearby. Walk up to a crafting table (within a few "
+                    + "blocks) and try again — 3x3 recipes need a table, unlike the 2x2 inventory craft.";
+            }
+
+            // Resolve the desired result item.
+            final net.minecraft.resources.Identifier resultId = net.minecraft.resources.Identifier.tryParse("minecraft:" + wanted);
+            if (resultId == null) {
+                return "Error: I don't recognize the item '" + wanted + "'.";
+            }
+            final net.minecraft.world.item.Item resultItem = net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(resultId);
+            if (resultItem == null) {
+                return "Error: couldn't find an item named '" + wanted + "'.";
+            }
+
+            final net.minecraft.server.MinecraftServer server = npc.level().getServer();
+            if (server == null) {
+                return "Error: crafting is only available on a server.";
+            }
+            final net.minecraft.world.item.crafting.RecipeManager recipes = server.getRecipeManager();
+
+            // The distinct items the NPC has (one representative stack each).
+            final java.util.List<net.minecraft.world.item.Item> inventoryItems = new java.util.ArrayList<>();
+            final java.util.Set<net.minecraft.world.item.Item> seen = new java.util.HashSet<>();
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && seen.add(stack.getItem())) {
+                    inventoryItems.add(stack.getItem());
+                }
+            }
+
+            // Crafting tables use the 3x3 grid.
+            final int gridSize = 3;
+            for (final net.minecraft.world.item.crafting.RecipeHolder<?> holder : recipes.getRecipes()) {
+                if (!(holder.value() instanceof net.minecraft.world.item.crafting.CraftingRecipe recipe)) {
+                    continue;
+                }
+                final java.util.List<net.minecraft.world.item.ItemStack> grid =
+                    findMatchingGridForTable(recipe, inventoryItems, gridSize, resultItem);
+                if (grid != null) {
+                    consumeGridItemsForTable(recipe, grid, inventoryItems);
+                    final net.minecraft.world.item.ItemStack result = recipe.assemble(
+                        net.minecraft.world.item.crafting.CraftingInput.of(gridSize, gridSize, grid));
+                    NpcData.addItem(npc, result);
+                    if (npc.level().getServer() != null) {
+                        NpcFileStorage.save(npc.level().getServer(), npc);
+                    }
+                    return "Crafted " + result.getCount() + "x " + result.getDisplayName().getString() + " (3x3 crafting table).";
+                }
+            }
+
+            return "I couldn't craft '" + wanted + "' at the crafting table — either there's no 3x3 recipe "
+                + "for it, or I don't have the ingredients. Check what you have with perceive.";
+        }
+
+        /** Returns true if there's a crafting table within reach of the NPC. */
+        private boolean isNearCraftingTable() {
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            final int radius = (int) Math.ceil(TABLE_REACH);
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                        if (npc.level().getBlockState(pos).is(net.minecraft.world.level.block.Blocks.CRAFTING_TABLE)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Builds candidate 3x3 grids from the NPC's items and returns the first grid for which the
+         * recipe matches and produces the desired result. Covers single-item grids, two-item
+         * arrangements, and three-in-a-row/column arrangements (for tools and other 3x3 recipes).
+         */
+        private java.util.List<net.minecraft.world.item.ItemStack> findMatchingGridForTable(
+            final net.minecraft.world.item.crafting.CraftingRecipe recipe,
+            final java.util.List<net.minecraft.world.item.Item> inventoryItems,
+            final int gridSize,
+            final net.minecraft.world.item.Item resultItem) {
+            final int cellCount = gridSize * gridSize;
+            final java.util.List<java.util.List<net.minecraft.world.item.ItemStack>> candidates = new java.util.ArrayList<>();
+
+            // Single-item grids: fill the whole grid with one item type.
+            for (final net.minecraft.world.item.Item item : inventoryItems) {
+                final java.util.List<net.minecraft.world.item.ItemStack> grid = new java.util.ArrayList<>();
+                for (int i = 0; i < cellCount; i++) {
+                    grid.add(new net.minecraft.world.item.ItemStack(item));
+                }
+                candidates.add(grid);
+            }
+
+            // Two-item arrangements: vertical (A above B) and horizontal (A then B).
+            for (int a = 0; a < inventoryItems.size(); a++) {
+                for (int b = a + 1; b < inventoryItems.size(); b++) {
+                    final net.minecraft.world.item.Item itemA = inventoryItems.get(a);
+                    final net.minecraft.world.item.Item itemB = inventoryItems.get(b);
+
+                    final java.util.List<net.minecraft.world.item.ItemStack> gridV = emptyGridForTable(cellCount);
+                    gridV.set(0, new net.minecraft.world.item.ItemStack(itemA));
+                    gridV.set(gridSize, new net.minecraft.world.item.ItemStack(itemB));
+                    candidates.add(gridV);
+
+                    final java.util.List<net.minecraft.world.item.ItemStack> gridH = emptyGridForTable(cellCount);
+                    gridH.set(0, new net.minecraft.world.item.ItemStack(itemA));
+                    gridH.set(1, new net.minecraft.world.item.ItemStack(itemB));
+                    candidates.add(gridH);
+                }
+            }
+
+            // Three-in-a-row arrangements (for tools like pickaxes: material across the top, sticks down).
+            // Try all ordered triples of distinct items in the top row + middle/bottom stick column.
+            for (int a = 0; a < inventoryItems.size(); a++) {
+                for (int b = 0; b < inventoryItems.size(); b++) {
+                    for (int c = 0; c < inventoryItems.size(); c++) {
+                        if (a == b || b == c || a == c) {
+                            continue;
+                        }
+                        final net.minecraft.world.item.Item mat = inventoryItems.get(a);
+                        final net.minecraft.world.item.Item mid = inventoryItems.get(b);
+                        final net.minecraft.world.item.Item bot = inventoryItems.get(c);
+                        final java.util.List<net.minecraft.world.item.ItemStack> grid = emptyGridForTable(cellCount);
+                        // Top row: material across.
+                        grid.set(0, new net.minecraft.world.item.ItemStack(mat));
+                        grid.set(1, new net.minecraft.world.item.ItemStack(mat));
+                        grid.set(2, new net.minecraft.world.item.ItemStack(mat));
+                        // Middle + bottom center: handle.
+                        grid.set(4, new net.minecraft.world.item.ItemStack(mid));
+                        grid.set(7, new net.minecraft.world.item.ItemStack(bot));
+                        candidates.add(grid);
+                    }
+                }
+            }
+
+            for (final java.util.List<net.minecraft.world.item.ItemStack> grid : candidates) {
+                try {
+                    final net.minecraft.world.item.crafting.CraftingInput input =
+                        net.minecraft.world.item.crafting.CraftingInput.of(gridSize, gridSize, grid);
+                    if (recipe.matches(input, npc.level())) {
+                        final net.minecraft.world.item.ItemStack result = recipe.assemble(input);
+                        if (!result.isEmpty() && result.is(resultItem)) {
+                            return grid;
+                        }
+                    }
+                } catch (final RuntimeException ignored) {
+                    // Some recipes throw on odd inputs; treat as no match.
+                }
+            }
+            return null;
+        }
+
+        /** Creates an empty 3x3 grid (all air). */
+        private java.util.List<net.minecraft.world.item.ItemStack> emptyGridForTable(final int cellCount) {
+            final java.util.List<net.minecraft.world.item.ItemStack> grid = new java.util.ArrayList<>();
+            for (int i = 0; i < cellCount; i++) {
+                grid.add(net.minecraft.world.item.ItemStack.EMPTY);
+            }
+            return grid;
+        }
+
+        /**
+         * Consumes the ingredients used by a successful table craft: for each non-empty cell in the
+         * matched grid, remove one of that item from the NPC's inventory.
+         */
+        private void consumeGridItemsForTable(
+            final net.minecraft.world.item.crafting.CraftingRecipe recipe,
+            final java.util.List<net.minecraft.world.item.ItemStack> grid,
+            final java.util.List<net.minecraft.world.item.Item> inventoryItems) {
+            for (final net.minecraft.world.item.ItemStack cell : grid) {
+                if (!cell.isEmpty()) {
+                    consumeOneForTable(cell.getItem());
+                }
+            }
+        }
+
+        /** Removes one item of the given type from the NPC's inventory, if present. */
+        private void consumeOneForTable(final net.minecraft.world.item.Item item) {
             for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
                 final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
                 if (!stack.isEmpty() && stack.getItem() == item) {
