@@ -683,6 +683,18 @@ public final class NpcToolRegistry {
                 }
             }
 
+            // Reach check: the NPC can place a block if it is within reach of its position (it doesn't
+            // have to stand exactly on the spot, just be close enough). If it's out of reach, tell it
+            // to move closer rather than failing silently.
+            final double reach = 5.0; // blocks
+            final double distSq = target.distToCenterSqr(npc.position());
+            if (distSq > reach * reach) {
+                final double dist = Math.sqrt(distSq);
+                return "That spot (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                    + ") is too far away (" + String.format("%.1f", dist) + " blocks). Move closer (within "
+                    + (int) reach + " blocks) and try again — use the move tool to walk toward it.";
+            }
+
             final boolean placed = level.setBlock(target, block.defaultBlockState(), 3, 512);
             if (!placed) {
                 return "Failed to place the block at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
