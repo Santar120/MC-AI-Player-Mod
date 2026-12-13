@@ -992,4 +992,62 @@ public final class NpcManager {
         prompt.append("Stay in character and act autonomously.");
         agent.runTurn(prompt.toString());
     }
+
+    /**
+     * Puts ALL AI Players to sleep for the end of the day: each one runs its sleep cycle (compaction +
+     * memory verification + a dream) off the main thread, and once they've all finished, the world
+     * clock advances to the next day (the vanilla WAKE_UP_FROM_SLEEP marker, the same one players use).
+     * Returns the number of AI Players that were put to sleep.
+     */
+    public static int sleepAllAndAdvanceDay(final MinecraftServer server) {
+        // Collect all live AI Player mannequins across all levels.
+        final java.util.List<Mannequin> npcs = new java.util.ArrayList<>();
+        for (final ServerLevel level : server.getAllLevels()) {
+            for (final Entity entity : level.getAllEntities()) {
+                if (entity instanceof Mannequin mannequin && STATES.containsKey(mannequin.getUUID())) {
+                    npcs.add(mannequin);
+                }
+            }
+        }
+        if (npcs.isEmpty()) {
+            return 0;
+        }
+
+        final NpcConfig config = NpcConfig.load(server);
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(npcs.size());
+
+        // Run each NPC's sleep cycle off-thread; count down when done.
+        for (final Mannequin npc : npcs) {
+            net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+                try {
+                    if (config.isConfigured()) {
+                        final NpcCompaction compaction = new NpcCompaction(server, npc, config, new com.example.aiplayer.llm.LlmClient());
+                        compaction.sleep();
+                    }
+                } catch (final Exception e) {
+                    LOGGER.error("NPC {} failed to sleep", npc.getUUID(), e);
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
+
+        // Wait for all NPCs to finish sleeping (with a timeout so we don't hang the caller forever),
+        // then advance the world clock to the next day.
+        try {
+            latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+
+        // Advance the overworld clock to the next day (vanilla wake-up-from-sleep marker).
+        final ServerLevel overworld = server.overworld();
+        final java.util.Optional<net.minecraft.core.Holder<net.minecraft.world.clock.WorldClock>> defaultClock =
+            overworld.dimensionType().defaultClock();
+        if (defaultClock.isPresent()) {
+            server.clockManager().moveToTimeMarker(defaultClock.get(), net.minecraft.world.clock.ClockTimeMarkers.WAKE_UP_FROM_SLEEP);
+            server.getPlayerList().broadcastAll(server.clockManager().createFullSyncPacket());
+        }
+        return npcs.size();
+    }
 }

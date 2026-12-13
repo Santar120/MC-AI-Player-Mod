@@ -126,7 +126,8 @@ public final class NpcCommand {
                 Commands.literal("remove")
                     .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::remove))
             )
-            .then(Commands.literal("list").executes(NpcCommand::list));
+            .then(Commands.literal("list").executes(NpcCommand::list))
+            .then(Commands.literal("sleepall").executes(NpcCommand::sleepAll));
     }
 
     private static int spawn(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
@@ -426,6 +427,29 @@ public final class NpcCommand {
         }
         final String message = sb.toString();
         source.sendSuccess(() -> Component.literal(message), false);
+        return 1;
+    }
+
+    /**
+     * /ai-player sleepall — puts all AI Players to sleep for the end of the day: each processes its
+     * compaction + dreams, and once they've all finished, the world advances to the next day.
+     */
+    private static int sleepAll(final CommandContext<CommandSourceStack> ctx) {
+        final CommandSourceStack source = ctx.getSource();
+        source.sendSuccess(() -> Component.literal("Putting all AI Players to sleep for the night..."), true);
+        // Run off-thread so the LLM sleep cycles don't block the server thread.
+        final net.minecraft.server.MinecraftServer server = source.getServer();
+        net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+            final int count = NpcManager.sleepAllAndAdvanceDay(server);
+            server.execute(() -> {
+                if (count == 0) {
+                    source.sendFailure(Component.literal("There are no AI Players to put to sleep."));
+                } else {
+                    source.sendSuccess(() -> Component.literal(
+                        count + " AI Player(s) slept, processed their dreams, and the world advanced to the next day."), true);
+                }
+            });
+        });
         return 1;
     }
 
