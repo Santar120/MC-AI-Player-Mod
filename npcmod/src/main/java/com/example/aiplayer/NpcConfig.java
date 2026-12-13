@@ -9,19 +9,20 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.world.level.storage.LevelResource;
+import net.minecraftforge.fml.loading.FMLPaths;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Per-world LLM configuration, stored as readable JSON at {@code AI-player/config.json}.
- * Holds the OpenAI-compatible server connection (base URL, model, API key) and the autonomy
- * settings (context-window sleep threshold, max tokens).
+ * Global LLM configuration, stored as readable JSON at {@code <minecraft>/config/aiplayer/config.json}
+ * (the standard Forge config folder), so it persists across ALL worlds rather than being tied to a
+ * single world save. Holds the OpenAI-compatible server connection (base URL, model, API key) and the
+ * autonomy settings (context-window sleep threshold, max tokens, parallel LLM, debug ticks).
  */
 public final class NpcConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcConfig.class);
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final LevelResource NPC_DIR = new LevelResource("AI-player");
+    private static final String CONFIG_DIR = "aiplayer";
     private static final String CONFIG_FILE = "config.json";
 
     /** Default context-usage percentage (0-100) at which an NPC "sleeps" (compacts). */
@@ -107,8 +108,13 @@ public final class NpcConfig {
         return baseUrl != null && !baseUrl.isEmpty() && model != null && !model.isEmpty();
     }
 
+    /**
+     * Returns the global config file path: {@code <minecraft>/config/aiplayer/config.json}. This is
+     * the standard Forge config folder, so the config persists across all worlds (it's not tied to a
+     * single world save). The server argument is kept for signature compatibility but isn't used.
+     */
     private static Path getConfigPath(final MinecraftServer server) {
-        return server.getWorldPath(NPC_DIR).resolve(CONFIG_FILE);
+        return FMLPaths.CONFIGDIR.get().resolve(CONFIG_DIR).resolve(CONFIG_FILE);
     }
 
     /** Loads the config from disk, or returns defaults if none exists. */
