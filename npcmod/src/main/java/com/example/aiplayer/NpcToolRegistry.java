@@ -573,9 +573,11 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Place a block from your inventory in front of you (or to your left/right/above/below) "
-                + "to build. Specify the block by its registry id (e.g. minecraft:oak_planks). You must "
-                + "have that block in your inventory.";
+            return "Place a block from your inventory to build. Specify the block by its registry id "
+                + "(e.g. minecraft:oak_planks). You must have that block in your inventory. You can place "
+                + "either RELATIVE to you (front/left/right/up/down/below) or at ABSOLUTE coordinates "
+                + "(give x, y, z) — use absolute coordinates to build structured things like a house "
+                + "methodically, laying out a floor plan without having to stand at every spot.";
         }
 
         @Override
@@ -598,6 +600,21 @@ public final class NpcToolRegistry {
             dirs.add("below");
             direction.add("enum", dirs);
             properties.add("direction", direction);
+
+            // Optional absolute coordinates: if x, y, and z are all given, the block is placed at that
+            // exact world position instead of relative to the NPC.
+            final JsonObject x = new JsonObject();
+            x.addProperty("type", "integer");
+            x.addProperty("description", "Optional absolute X coordinate (use with y and z for absolute placement).");
+            properties.add("x", x);
+            final JsonObject y = new JsonObject();
+            y.addProperty("type", "integer");
+            y.addProperty("description", "Optional absolute Y coordinate (use with x and z for absolute placement).");
+            properties.add("y", y);
+            final JsonObject z = new JsonObject();
+            z.addProperty("type", "integer");
+            z.addProperty("description", "Optional absolute Z coordinate (use with x and y for absolute placement).");
+            properties.add("z", z);
 
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
@@ -642,19 +659,28 @@ public final class NpcToolRegistry {
             stack.shrink(1);
             NpcData.setItem(npc, foundSlot, stack);
 
-            // Determine the placement position.
+            // Determine the placement position: absolute coordinates if x/y/z are all given, otherwise
+            // relative to the NPC (front/left/right/up/down/below).
             final net.minecraft.world.level.Level level = npc.level();
-            final net.minecraft.core.BlockPos feet = npc.blockPosition();
-            final net.minecraft.core.Direction facing = npc.getDirection();
-            final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
             net.minecraft.core.BlockPos target;
-            switch (dirArg) {
-                case "left" -> target = feet.relative(facing.getClockWise());
-                case "right" -> target = feet.relative(facing.getCounterClockWise());
-                case "up" -> target = feet.relative(net.minecraft.core.Direction.UP);
-                case "down" -> target = feet.relative(net.minecraft.core.Direction.DOWN);
-                case "below" -> target = feet.below();
-                default -> target = feet.relative(facing); // front
+            if (arguments.has("x") && arguments.has("y") && arguments.has("z")) {
+                target = new net.minecraft.core.BlockPos(
+                    arguments.get("x").getAsInt(),
+                    arguments.get("y").getAsInt(),
+                    arguments.get("z").getAsInt()
+                );
+            } else {
+                final net.minecraft.core.BlockPos feet = npc.blockPosition();
+                final net.minecraft.core.Direction facing = npc.getDirection();
+                final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
+                switch (dirArg) {
+                    case "left" -> target = feet.relative(facing.getClockWise());
+                    case "right" -> target = feet.relative(facing.getCounterClockWise());
+                    case "up" -> target = feet.relative(net.minecraft.core.Direction.UP);
+                    case "down" -> target = feet.relative(net.minecraft.core.Direction.DOWN);
+                    case "below" -> target = feet.below();
+                    default -> target = feet.relative(facing); // front
+                }
             }
 
             final boolean placed = level.setBlock(target, block.defaultBlockState(), 3, 512);
