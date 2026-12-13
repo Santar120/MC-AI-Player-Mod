@@ -75,6 +75,7 @@ public final class NpcToolRegistry {
         tools.add(new GiveDropTool());
         tools.add(new EmoteTool());
         tools.add(new DescribeSelfTool());
+        tools.add(new SleepTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -2045,6 +2046,92 @@ public final class NpcToolRegistry {
             }
 
             return sb.toString();
+        }
+    }
+
+    /**
+     * sleep — let the NPC physically sleep in a nearby bed. Sleeping in a bed is the in-game trigger
+     * for the NPC's "sleep" (compaction) system: it lies down, and when it wakes, its session has been
+     * compacted into a continuity summary and its memories verified. This ties the physical act of
+     * sleeping to the mental sleep/compaction system.
+     */
+    private final class SleepTool implements Tool {
+        /** How far (in blocks) the NPC must be from a bed to sleep in it. */
+        private static final double BED_REACH = 5.0;
+
+        @Override
+        public String name() {
+            return "sleep";
+        }
+
+        @Override
+        public String description() {
+            return "Sleep in a nearby bed. Lying down in a bed triggers your 'sleep' (compaction): when "
+                + "you wake, your session is summarized and your memories are verified. You must be near "
+                + "a bed. Use this at night or when you want to rest and tidy your mind.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            // Find a nearby bed.
+            final net.minecraft.core.BlockPos bedPos = findNearbyBed();
+            if (bedPos == null) {
+                return "There's no bed nearby to sleep in. Place or find a bed, then try again.";
+            }
+
+            // Lie down in the bed (public LivingEntity.startSleeping works for any entity).
+            final boolean started = npc.startSleeping(bedPos);
+            if (!started) {
+                return "I couldn't sleep in that bed (maybe it's occupied or blocked).";
+            }
+
+            // Trigger the mental sleep (compaction + memory verification) — this is the "REM" that
+            // happens while the NPC is asleep. Run it off-thread so it doesn't lag the game.
+            final net.minecraft.server.MinecraftServer server = npc.level().getServer();
+            if (server != null) {
+                final net.minecraft.world.entity.decoration.Mannequin npcRef = npc;
+                net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+                    try {
+                        final NpcConfig config = NpcConfig.load(server);
+                        if (config.isConfigured()) {
+                            final NpcCompaction compaction = new NpcCompaction(server, npcRef, config, new com.example.aiplayer.llm.LlmClient());
+                            compaction.sleep();
+                        }
+                    } catch (final Exception e) {
+                        // Compaction failure shouldn't break the sleep; log and continue.
+                    }
+                });
+            }
+
+            return "You lie down in the bed and fall asleep. While you sleep, your mind compacts your "
+                + "recent experiences into a summary and verifies your memories. You'll wake rested.";
+        }
+
+        /** Finds a nearby unoccupied bed within reach, or null if there is none. */
+        private net.minecraft.core.BlockPos findNearbyBed() {
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            final int radius = (int) Math.ceil(BED_REACH);
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                        final net.minecraft.world.level.block.state.BlockState state = npc.level().getBlockState(pos);
+                        if (state.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+                            && !state.getValue(net.minecraft.world.level.block.BedBlock.OCCUPIED)) {
+                            return pos;
+                        }
+                    }
+                }
+            }
+            return null;
         }
     }
 
