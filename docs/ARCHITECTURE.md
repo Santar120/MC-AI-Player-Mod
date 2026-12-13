@@ -100,6 +100,16 @@ The NPC behaves like a player, driven by `NpcManager.tickSurvival(...)` on each 
 - **Inventory & hunger & spawn point** are persisted in the entity's `CUSTOM_DATA` component
   (`DataComponents.CUSTOM_DATA`), which Minecraft saves/loads automatically with the entity. See
   `NpcData` for the read/write helpers. Items are serialized with `ItemStack.CODEC` into a `ListTag`.
+- **Readable JSON mirror:** `NpcFileStorage` additionally writes each NPC's state to a dedicated,
+  human-readable folder inside the world save: `AI-player/<uuid>/data.json` (hunger, spawn point,
+  and inventory items as `{id, count, slot}` entries). This is a *mirror* for browsing/editing —
+  the `CUSTOM_DATA` on the entity remains the source of truth that the game loads. The JSON is
+  written on spawn, on item pickup, on feeding, periodically while ticking, and on respawn; it is
+  deleted when the NPC is removed.
+- **Item pickup:** `NpcManager.pickUpNearbyItems(...)` runs every 10 ticks and pulls nearby
+  `ItemEntity` drops (within ~1 block) into the NPC's inventory via `NpcData.addItem(...)`, which
+  merges stacks and fills empty slots. Vanilla item pickup only works for `Player` entities
+  (`ItemEntity.playerTouch`), so this is implemented manually for the Mannequin-based NPC.
 
 > Why vanilla Mannequin (not a subclass): a custom `EntityType` subclass does not automatically get
 > player-model rendering (the render dispatcher matches `ClientMannequin` by `instanceof`), and the

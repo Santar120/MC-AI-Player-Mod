@@ -4,6 +4,7 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
+import java.util.UUID;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.IntegerArgument;
@@ -62,7 +63,21 @@ public final class NpcCommand {
             )
             .then(Commands.literal("feed").executes(NpcCommand::feed))
             .then(Commands.literal("inventory").executes(NpcCommand::openInventory))
-            .then(Commands.literal("remove").executes(NpcCommand::remove))
+            .then(Commands.literal("enable-autonomy").executes(NpcCommand::enableAutonomy))
+            .then(Commands.literal("disable-autonomy").executes(NpcCommand::disableAutonomy))
+            .then(
+                Commands.literal("config")
+                    .then(Commands.literal("set")
+                        .then(Commands.argument("key", StringArgument.word())
+                            .then(Commands.argument("value", StringArgument.greedyString())
+                                .executes(NpcCommand::configSet))))
+                    .then(Commands.literal("show").executes(NpcCommand::configShow))
+                    .then(Commands.literal("models").executes(NpcCommand::configModels))
+            )
+            .then(
+                Commands.literal("remove")
+                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::remove))
+            )
             .then(Commands.literal("list").executes(NpcCommand::list));
     }
 
@@ -105,7 +120,8 @@ public final class NpcCommand {
         }
         // Persist the new NPC to disk immediately.
         NpcManager.forceSave(source.getLevel());
-        source.sendSuccess(() -> Component.literal("Spawned NPC '" + name + "'"), true);
+        final UUID spawnedUuid = spawned.getUUID();
+        source.sendSuccess(() -> Component.literal("Added AI Player NPC '" + name + "' [" + spawnedUuid + "]"), true);
         return 1;
     }
 
@@ -155,8 +171,17 @@ public final class NpcCommand {
 
     private static int remove(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
-        final Entity entity = source.getEntityOrException();
-        NpcManager.removeNpc(entity.getUUID());
+        final String target = StringArgument.getString(ctx, "target");
+
+        // Find the NPC by GUID (UUID) or by name (custom name).
+        final Entity entity = findNpcByTarget(source, target);
+        if (entity == null) {
+            throw new SimpleCommandExceptionType(Component.literal("No AI Player NPC found matching '" + target + "'")).create();
+        }
+
+        final UUID npcUuid = entity.getUUID();
+        final String npcName = entity.getCustomName() != null ? entity.getCustomName().getString() : "(unnamed)";
+        NpcManager.removeNpc(npcUuid);
         // Remove the chunk-loader ticket before discarding so we can still read its position.
         if (entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin) {
             NpcManager.unloadChunksForNpc(source.getLevel(), mannequin);
@@ -165,23 +190,64 @@ public final class NpcCommand {
         // Persist the removal to disk. Vanilla removes the entity from memory but does not always
         // re-write the entity region file immediately, so a removed NPC can reappear on reload.
         NpcManager.forceSave(source.getLevel());
-        source.sendSuccess(() -> Component.literal("NPC removed"), true);
+        // Delete the NPC's readable JSON folder (AI-player/<uuid>/).
+        NpcFileStorage.delete(source.getServer(), npcUuid);
+        source.sendSuccess(() -> Component.literal("Removed AI Player NPC '" + npcName + "' (" + npcUuid + ")"), true);
         return 1;
+    }
+
+    /**
+     * Finds a tracked AI Player NPC by GUID (UUID string) or by name (custom name, case-insensitive).
+     * Returns null if no match is found.
+     */
+    private static Entity findNpcByTarget(final CommandSourceStack source, final String target) {
+        // Try GUID first.
+        try {
+            final UUID uuid = UUID.fromString(target);
+            for (final net.minecraft.server.level.ServerLevel level : source.getServer().getAllLevels()) {
+                final Entity entity = level.getEntity(uuid);
+                if (entity != null && NpcManager.getState(uuid) != null) {
+                    return entity;
+                }
+            }
+        } catch (final IllegalArgumentException ignored) {
+            // Not a valid UUID; fall through to name matching.
+        }
+
+        // Try name (case-insensitive).
+        final String lowerTarget = target.toLowerCase();
+        for (final UUID uuid : NpcManager.trackedUuids()) {
+            for (final net.minecraft.server.level.ServerLevel level : source.getServer().getAllLevels()) {
+                final Entity entity = level.getEntity(uuid);
+                if (entity != null && entity.getCustomName() != null
+                    && entity.getCustomName().getString().toLowerCase().equals(lowerTarget)) {
+                    return entity;
+                }
+            }
+        }
+        return null;
     }
 
     private static int list(final CommandContext<CommandSourceStack> ctx) {
         final CommandSourceStack source = ctx.getSource();
+        final StringBuilder sb = new StringBuilder("Active AI Player NPCs:");
         int live = 0;
-        for (final java.util.UUID uuid : NpcManager.trackedUuids()) {
+        for (final UUID uuid : NpcManager.trackedUuids()) {
             for (final net.minecraft.server.level.ServerLevel level : source.getServer().getAllLevels()) {
-                if (level.getEntity(uuid) != null) {
+                final Entity entity = level.getEntity(uuid);
+                if (entity != null) {
+                    final String name = entity.getCustomName() != null ? entity.getCustomName().getString() : "(unnamed)";
+                    sb.append("\n - ").append(name).append(" [").append(uuid).append("]");
                     live++;
                     break;
                 }
             }
         }
-        final int finalLive = live;
-        source.sendSuccess(() -> Component.literal("Active NPCs: " + finalLive), false);
+        if (live == 0) {
+            sb.append(" (none)");
+        }
+        final String message = sb.toString();
+        source.sendSuccess(() -> Component.literal(message), false);
         return 1;
     }
 
@@ -202,6 +268,7 @@ public final class NpcCommand {
             throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
         }
         NpcData.setHunger(mannequin, 20);
+        NpcFileStorage.save(source.getServer(), mannequin);
         source.sendSuccess(() -> Component.literal("Fed the NPC"), true);
         return 1;
     }
@@ -230,6 +297,107 @@ public final class NpcCommand {
                 // Note: changes made in this UI are not written back automatically; a follow-up
                 // can persist them by listening to container changes.
                 return net.minecraft.world.inventory.ChestMenu.threeRows(containerId, playerInventory, container);
+            }
+        });
+        return 1;
+    }
+
+    /** Enables LLM-driven autonomy for the looked-at NPC. */
+    private static int enableAutonomy(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final Entity entity = source.getEntityOrException();
+        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
+            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
+        }
+        NpcManager.setAutonomy(mannequin, true);
+        source.sendSuccess(() -> Component.literal("Autonomy enabled for the NPC"), true);
+        return 1;
+    }
+
+    /** Disables LLM-driven autonomy for the looked-at NPC. */
+    private static int disableAutonomy(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final Entity entity = source.getEntityOrException();
+        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
+            throw new SimpleCommandExceptionType(Component.literal("You must be looking at an AI Player NPC")).create();
+        }
+        NpcManager.setAutonomy(mannequin, false);
+        source.sendSuccess(() -> Component.literal("Autonomy disabled for the NPC"), true);
+        return 1;
+    }
+
+    /** /ai-player config set <key> <value> — update the LLM config. */
+    private static int configSet(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String key = StringArgument.getString(ctx, "key");
+        final String value = StringArgument.getString(ctx, "value");
+        final NpcConfig config = NpcConfig.load(source.getServer());
+
+        switch (key.toLowerCase()) {
+            case "baseurl", "base_url", "url" -> config.setBaseUrl(value);
+            case "apikey", "api_key", "key" -> config.setApiKey(value);
+            case "model" -> config.setModel(value);
+            case "sleepthreshold", "sleep_threshold", "threshold" -> {
+                try {
+                    config.setSleepThreshold(Integer.parseInt(value));
+                } catch (final NumberFormatException e) {
+                    source.sendFailure(Component.literal("Sleep threshold must be a number (1-100)"));
+                    return 0;
+                }
+            }
+            case "maxtokens", "max_tokens" -> {
+                try {
+                    config.setMaxTokens(Integer.parseInt(value));
+                } catch (final NumberFormatException e) {
+                    source.sendFailure(Component.literal("Max tokens must be a number"));
+                    return 0;
+                }
+            }
+            default -> {
+                source.sendFailure(Component.literal("Unknown config key: " + key + ". Use: baseurl, apikey, model, sleepthreshold, maxtokens"));
+                return 0;
+            }
+        }
+
+        config.save(source.getServer());
+        source.sendSuccess(() -> Component.literal("Config updated: " + key + " = " + value), true);
+        return 1;
+    }
+
+    /** /ai-player config show — display the current LLM config. */
+    private static int configShow(final CommandContext<CommandSourceStack> ctx) {
+        final CommandSourceStack source = ctx.getSource();
+        final NpcConfig config = NpcConfig.load(source.getServer());
+        final String maskedKey = config.getApiKey().isEmpty() ? "(not set)" : "(set)";
+        source.sendSuccess(() -> Component.literal(
+            "LLM config — baseUrl: " + (config.getBaseUrl().isEmpty() ? "(not set)" : config.getBaseUrl())
+                + ", model: " + (config.getModel().isEmpty() ? "(not set)" : config.getModel())
+                + ", apiKey: " + maskedKey
+                + ", sleepThreshold: " + config.getSleepThreshold() + "%, maxTokens: " + config.getMaxTokens()
+        ), false);
+        return 1;
+    }
+
+    /** /ai-player config models — list available models from the LLM server. */
+    private static int configModels(final CommandContext<CommandSourceStack> ctx) {
+        final CommandSourceStack source = ctx.getSource();
+        final NpcConfig config = NpcConfig.load(source.getServer());
+        if (config.getBaseUrl().isEmpty()) {
+            source.sendFailure(Component.literal("No base URL configured. Use /ai-player config set baseurl <url>"));
+            return 0;
+        }
+
+        source.sendSuccess(() -> Component.literal("Fetching models..."), false);
+        // Fetch on a background thread so we don't block the server.
+        net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+            try {
+                final java.util.List<String> models = new com.example.aiplayer.llm.LlmClient()
+                    .listModels(config.getBaseUrl(), config.getApiKey());
+                final String joined = String.join(", ", models);
+                source.getServer().execute(() -> source.sendSuccess(
+                    () -> Component.literal("Available models: " + (joined.isEmpty() ? "(none)" : joined)), false));
+            } catch (final Exception e) {
+                source.getServer().execute(() -> source.sendFailure(Component.literal("Failed to fetch models: " + e.getMessage())));
             }
         });
         return 1;

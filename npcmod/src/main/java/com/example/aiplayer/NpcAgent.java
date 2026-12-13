@@ -1,0 +1,208 @@
+package com.example.aiplayer;
+
+import com.example.aiplayer.llm.LlmClient;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.entity.decoration.Mannequin;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * The NPC's autonomy engine: builds the conversation wire, calls the LLM, executes any tool calls
+ * it requests, and loops until the model stops asking for tools. Ported from the Daily app's
+ * AgentEngine (non-streaming variant).
+ *
+ * <p>Runs off the server tick thread (called from {@code Util.backgroundExecutor()}) so LLM latency
+ * never lags the game.</p>
+ */
+public final class NpcAgent {
+    private static final Logger LOGGER = LoggerFactory.getLogger(NpcAgent.class);
+
+    /** chars / 4 ~= tokens (Daily's estimateTokens). */
+    private static int estimateTokens(final String text) {
+        return Math.max(1, text.length() / 4);
+    }
+
+    private final MinecraftServer server;
+    private final Mannequin npc;
+    private final NpcConfig config;
+    private final LlmClient llmClient;
+    private final NpcToolRegistry tools;
+
+    public NpcAgent(final MinecraftServer server, final Mannequin npc, final NpcConfig config, final LlmClient llmClient) {
+        this.server = server;
+        this.npc = npc;
+        this.config = config;
+        this.llmClient = llmClient;
+        this.tools = new NpcToolRegistry(server, npc);
+    }
+
+    /**
+     * Runs one full agent turn: build the wire from the session + memories, call the LLM, execute
+     * tool calls, and repeat until the model produces a final text response (no tool calls) or the
+     * step limit is hit. Returns the NPC's final text response (may be null).
+     */
+    public String runTurn(final String userMessage) {
+        final List<NpcMemory> memories = NpcMemory.load(server, npc.getUUID());
+        final List<NpcSession> session = NpcSession.load(server, npc.getUUID());
+
+        // Record the user message in the session.
+        final NpcSession userMsg = new NpcSession(NpcSession.ROLE_USER, userMessage);
+        NpcSession.append(server, npc.getUUID(), userMsg);
+        session.add(userMsg);
+
+        // Build the wire: system prompt + summary + memories + history + user message.
+        final List<JsonObject> messages = buildWire(session, memories);
+        final JsonArray toolSpecs = tools.specs();
+
+        int step = 0;
+        final int maxSteps = 8;
+        while (step < maxSteps) {
+            step++;
+
+            final LlmClient.Completion completion;
+            try {
+                completion = llmClient.chatCompletion(
+                    config.getBaseUrl(),
+                    config.getApiKey(),
+                    config.getModel(),
+                    messages,
+                    toolSpecs,
+                    config.getMaxTokens()
+                );
+            } catch (final Exception e) {
+                LOGGER.error("LLM call failed for NPC {}", npc.getUUID(), e);
+                final NpcSession errorMsg = new NpcSession(NpcSession.ROLE_SYSTEM, "LLM error: " + e.getMessage());
+                NpcSession.append(server, npc.getUUID(), errorMsg);
+                return null;
+            }
+
+            // No tool calls -> final response.
+            if (!completion.hasToolCalls()) {
+                final String text = completion.text() != null ? completion.text().trim() : "";
+                if (!text.isEmpty()) {
+                    final NpcSession assistantMsg = new NpcSession(NpcSession.ROLE_ASSISTANT, text);
+                    NpcSession.append(server, npc.getUUID(), assistantMsg);
+                }
+                return text;
+            }
+
+            // The model asked for tools: append the assistant message with tool_calls, then each
+            // tool's result as a tool message.
+            final JsonObject assistantMessage = new JsonObject();
+            assistantMessage.addProperty("role", "assistant");
+            assistantMessage.add("content", completion.text() != null ? com.google.gson.JsonNull.INSTANCE : new com.google.gson.JsonPrimitive(""));
+            final JsonArray toolCallsArray = new JsonArray();
+            for (final LlmClient.ToolCall call : completion.toolCalls()) {
+                final JsonObject tc = new JsonObject();
+                tc.addProperty("id", call.id());
+                tc.addProperty("type", "function");
+                final JsonObject function = new JsonObject();
+                function.addProperty("name", call.name());
+                function.addProperty("arguments", call.arguments());
+                tc.add("function", function);
+                toolCallsArray.add(tc);
+            }
+            assistantMessage.add("tool_calls", toolCallsArray);
+            messages.add(assistantMessage);
+
+            for (final LlmClient.ToolCall call : completion.toolCalls()) {
+                final String result = tools.execute(call.name(), call.arguments());
+                final JsonObject toolMessage = new JsonObject();
+                toolMessage.addProperty("role", "tool");
+                toolMessage.addProperty("tool_call_id", call.id());
+                toolMessage.addProperty("content", result);
+                messages.add(toolMessage);
+
+                // Record tool activity in the session.
+                final NpcSession toolMsg = new NpcSession(NpcSession.ROLE_TOOL, result, call.name());
+                NpcSession.append(server, npc.getUUID(), toolMsg);
+            }
+        }
+
+        LOGGER.warn("NPC {} hit the step limit ({} steps)", npc.getUUID(), maxSteps);
+        return null;
+    }
+
+    /**
+     * Builds the conversation wire: system prompt, continuity summary (if any), recalled memories,
+     * the non-archived session history, and the new user message.
+     */
+    private List<JsonObject> buildWire(final List<NpcSession> session, final List<NpcMemory> memories) {
+        final List<JsonObject> messages = new ArrayList<>();
+
+        // System prompt.
+        final JsonObject system = new JsonObject();
+        system.addProperty("role", "system");
+        system.addProperty("content", buildSystemPrompt(memories));
+        messages.add(system);
+
+        // Continuity summary (the latest non-archived summary message).
+        for (final NpcSession msg : session) {
+            if (msg.role.equals(NpcSession.ROLE_SUMMARY) && !msg.archived) {
+                final JsonObject summary = new JsonObject();
+                summary.addProperty("role", "system");
+                summary.addProperty("content", "Earlier (continuity summary from the last sleep):\n" + msg.content);
+                messages.add(summary);
+            }
+        }
+
+        // Session history (non-archived user/assistant/tool messages).
+        for (final NpcSession msg : session) {
+            if (msg.archived || msg.role.equals(NpcSession.ROLE_SUMMARY)) {
+                continue;
+            }
+            final JsonObject wire = new JsonObject();
+            wire.addProperty("role", msg.role);
+            wire.addProperty("content", msg.content);
+            messages.add(wire);
+        }
+
+        return messages;
+    }
+
+    /** Builds the system prompt, including the NPC's identity and recalled memories. */
+    private String buildSystemPrompt(final List<NpcMemory> memories) {
+        final String name = npc.getCustomName() != null ? npc.getCustomName().getString() : "an AI Player NPC";
+        final StringBuilder sb = new StringBuilder();
+        sb.append("You are ").append(name).append(", a player-like NPC living in a Minecraft world. ");
+        sb.append("You can move, look around, build, gather resources, eat, chat with players, and remember things. ");
+        sb.append("Act autonomously and stay in character. Use your tools to interact with the world.\n\n");
+
+        if (!memories.isEmpty()) {
+            sb.append("Your memories (durable facts you carry across sessions):\n");
+            final List<NpcMemory> active = memories.stream()
+                .filter(m -> m.status.equals(NpcMemory.STATUS_ACTIVE))
+                .sorted((a, b) -> Double.compare(b.effectiveRelevance(), a.effectiveRelevance()))
+                .limit(20)
+                .toList();
+            for (final NpcMemory memory : active) {
+                sb.append("- [").append(memory.kind).append("] ").append(memory.text).append("\n");
+            }
+            sb.append("\n");
+        }
+
+        return sb.toString();
+    }
+
+    /**
+     * Estimates the context-window usage (0-100) of the current session, for the sleep gate.
+     */
+    public int estimateContextUsage() {
+        final List<NpcSession> session = NpcSession.load(server, npc.getUUID());
+        int chars = 0;
+        for (final NpcSession msg : session) {
+            if (!msg.archived) {
+                chars += msg.content.length();
+            }
+        }
+        // Assume a 8192-token context window as a fallback (Daily's fallbackContextWindow).
+        final int windowTokens = 8192;
+        final int usedTokens = estimateTokens(String.valueOf(chars));
+        return Math.min(100, (usedTokens * 100) / windowTokens);
+    }
+}

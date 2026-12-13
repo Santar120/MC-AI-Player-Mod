@@ -1,0 +1,134 @@
+package com.example.aiplayer;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.storage.LevelResource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Per-world LLM configuration, stored as readable JSON at {@code AI-player/config.json}.
+ * Holds the OpenAI-compatible server connection (base URL, model, API key) and the autonomy
+ * settings (context-window sleep threshold, max tokens).
+ */
+public final class NpcConfig {
+    private static final Logger LOGGER = LoggerFactory.getLogger(NpcConfig.class);
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final LevelResource NPC_DIR = new LevelResource("AI-player");
+    private static final String CONFIG_FILE = "config.json";
+
+    /** Default context-usage percentage (0-100) at which an NPC "sleeps" (compacts). */
+    public static final int DEFAULT_SLEEP_THRESHOLD = 80;
+    /** Default max completion tokens per model step. */
+    public static final int DEFAULT_MAX_TOKENS = 1024;
+
+    private String baseUrl = "";
+    private String apiKey = "";
+    private String model = "";
+    private int sleepThreshold = DEFAULT_SLEEP_THRESHOLD;
+    private int maxTokens = DEFAULT_MAX_TOKENS;
+
+    public String getBaseUrl() {
+        return baseUrl;
+    }
+
+    public void setBaseUrl(final String baseUrl) {
+        this.baseUrl = baseUrl;
+    }
+
+    public String getApiKey() {
+        return apiKey;
+    }
+
+    public void setApiKey(final String apiKey) {
+        this.apiKey = apiKey;
+    }
+
+    public String getModel() {
+        return model;
+    }
+
+    public void setModel(final String model) {
+        this.model = model;
+    }
+
+    public int getSleepThreshold() {
+        return sleepThreshold;
+    }
+
+    public void setSleepThreshold(final int sleepThreshold) {
+        this.sleepThreshold = Math.max(1, Math.min(100, sleepThreshold));
+    }
+
+    public int getMaxTokens() {
+        return maxTokens;
+    }
+
+    public void setMaxTokens(final int maxTokens) {
+        this.maxTokens = maxTokens;
+    }
+
+    /** Returns whether an LLM connection is configured (base URL + model set). */
+    public boolean isConfigured() {
+        return baseUrl != null && !baseUrl.isEmpty() && model != null && !model.isEmpty();
+    }
+
+    private static Path getConfigPath(final MinecraftServer server) {
+        return server.getWorldPath(NPC_DIR).resolve(CONFIG_FILE);
+    }
+
+    /** Loads the config from disk, or returns defaults if none exists. */
+    public static NpcConfig load(final MinecraftServer server) {
+        final NpcConfig config = new NpcConfig();
+        try {
+            final Path path = getConfigPath(server);
+            if (Files.exists(path)) {
+                final JsonObject json = JsonParser.parseString(Files.readString(path, StandardCharsets.UTF_8)).getAsJsonObject();
+                if (json.has("baseUrl")) {
+                    config.baseUrl = json.get("baseUrl").getAsString();
+                }
+                if (json.has("apiKey")) {
+                    config.apiKey = json.get("apiKey").getAsString();
+                }
+                if (json.has("model")) {
+                    config.model = json.get("model").getAsString();
+                }
+                if (json.has("sleepThreshold")) {
+                    config.sleepThreshold = json.get("sleepThreshold").getAsInt();
+                }
+                if (json.has("maxTokens")) {
+                    config.maxTokens = json.get("maxTokens").getAsInt();
+                }
+            }
+        } catch (final IOException | RuntimeException e) {
+            LOGGER.error("Failed to load AI Player config", e);
+        }
+        return config;
+    }
+
+    /** Saves the config to disk as readable JSON. */
+    public void save(final MinecraftServer server) {
+        try {
+            final Path path = getConfigPath(server);
+            Files.createDirectories(path.getParent());
+
+            final JsonObject json = new JsonObject();
+            json.addProperty("baseUrl", baseUrl);
+            json.addProperty("apiKey", apiKey);
+            json.addProperty("model", model);
+            json.addProperty("sleepThreshold", sleepThreshold);
+            json.addProperty("maxTokens", maxTokens);
+
+            Files.writeString(path, GSON.toJson(json), StandardCharsets.UTF_8);
+        } catch (final IOException e) {
+            LOGGER.error("Failed to save AI Player config", e);
+        }
+    }
+}

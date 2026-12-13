@@ -4,12 +4,14 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.decoration.Mannequin;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ResolvableProfile;
 import net.minecraft.world.level.ChunkPos;
@@ -45,6 +47,12 @@ public final class NpcManager {
         public boolean jumping = false;
         public Vec3 anchor;
         public int tick = 0;
+        /** Whether this NPC is LLM-driven (autonomy enabled). */
+        public boolean autonomous = false;
+        /** Whether an autonomous turn is currently running (so we don't stack turns). */
+        public boolean agentBusy = false;
+        /** Ticks since the last autonomous turn, used to pace turns. */
+        public int ticksSinceLastTurn = 0;
     }
 
     /** Number of chunks (radius) to force-load around each NPC. */
@@ -85,6 +93,11 @@ public final class NpcManager {
         // Initialize player-like state: full hunger and a spawn point at the current location.
         NpcData.setHunger(mannequin, 20);
         NpcData.setSpawnPoint(mannequin, mannequin.blockPosition());
+
+        // Mirror the initial state to the readable JSON folder (AI-player/<uuid>/data.json).
+        if (level.getServer() != null) {
+            NpcFileStorage.save(level.getServer(), mannequin);
+        }
 
         // Force-load a radius of chunks around the NPC so it stays active.
         loadChunksForNpc(level, mannequin);
@@ -176,6 +189,9 @@ public final class NpcManager {
                     default -> {}
                 }
             }
+
+            // Kick off LLM-driven autonomous turns for autonomous NPCs (runs off-thread).
+            tickAutonomy(level);
         }
     }
 
@@ -211,6 +227,46 @@ public final class NpcManager {
         // Starvation damage when food is empty.
         if (hunger <= 0 && state.tick % 80 == 0) {
             mannequin.hurt(mannequin.damageSources().starve(), 1.0F);
+        }
+
+        // Pick up nearby items into the NPC's inventory.
+        if (state.tick % 10 == 0) {
+            pickUpNearbyItems(mannequin, level);
+        }
+
+        // Periodically mirror state to the readable JSON folder (AI-player/<uuid>/data.json).
+        if (state.tick % 100 == 0 && level.getServer() != null) {
+            NpcFileStorage.save(level.getServer(), mannequin);
+        }
+    }
+
+    /**
+     * Picks up nearby dropped items into the NPC's inventory, mimicking player item pickup.
+     * Items within a small reach of the NPC are added to its persisted inventory; items that
+     * don't fit are left on the ground.
+     */
+    private static void pickUpNearbyItems(final Mannequin mannequin, final ServerLevel level) {
+        final net.minecraft.world.phys.AABB pickupArea = mannequin.getBoundingBox().inflate(1.0, 0.5, 1.0);
+        boolean pickedUpAny = false;
+        for (final ItemEntity itemEntity : level.getEntitiesOfClass(ItemEntity.class, pickupArea, e -> !e.isRemoved() && !e.hasPickUpDelay())) {
+            final net.minecraft.world.item.ItemStack stack = itemEntity.getItem();
+            if (stack.isEmpty()) {
+                continue;
+            }
+            final int originalCount = stack.getCount();
+            final int leftover = NpcData.addItem(mannequin, stack);
+            if (leftover <= 0) {
+                itemEntity.discard();
+                pickedUpAny = true;
+            } else if (leftover < originalCount) {
+                // Partially picked up: shrink the dropped stack to what remains.
+                itemEntity.setItem(stack.copyWithCount(leftover));
+                pickedUpAny = true;
+            }
+        }
+        // Mirror the updated inventory to the readable JSON folder.
+        if (pickedUpAny && level.getServer() != null) {
+            NpcFileStorage.save(level.getServer(), mannequin);
         }
     }
 
@@ -259,6 +315,13 @@ public final class NpcManager {
             newState.anchor = Vec3.atBottomCenterOf(respawnPos);
             STATES.put(revived.getUUID(), newState);
             loadChunksForNpc(level, revived);
+
+            // Mirror the revived NPC's state to its readable JSON folder, and remove the old
+            // (dead) NPC's folder since it has a different UUID.
+            if (level.getServer() != null) {
+                NpcFileStorage.save(level.getServer(), revived);
+                NpcFileStorage.delete(level.getServer(), deadNpc.getUUID());
+            }
         }
     }
 
@@ -297,5 +360,88 @@ public final class NpcManager {
             mannequin.setYBodyRot(yaw);
         }
         mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
+    }
+
+    // ---- Autonomy (LLM-driven) ----
+
+    /**
+     * Enables or disables LLM-driven autonomy for an NPC.
+     */
+    public static void setAutonomy(final Mannequin mannequin, final boolean enabled) {
+        final NpcState state = STATES.get(mannequin.getUUID());
+        if (state != null) {
+            state.autonomous = enabled;
+        }
+    }
+
+    public static boolean isAutonomous(final UUID uuid) {
+        final NpcState state = STATES.get(uuid);
+        return state != null && state.autonomous;
+    }
+
+    /**
+     * Called each server tick: if an NPC is autonomous and not busy, kick off an autonomous turn
+     * on a background thread (so LLM latency never lags the game). Turns are paced so they don't
+     * run back-to-back.
+     */
+    public static void tickAutonomy(final ServerLevel level) {
+        if (STATES.isEmpty()) {
+            return;
+        }
+        final MinecraftServer server = level.getServer();
+        if (server == null) {
+            return;
+        }
+
+        for (final Entity entity : level.getAllEntities()) {
+            if (!(entity instanceof Mannequin mannequin)) {
+                continue;
+            }
+            final NpcState state = STATES.get(mannequin.getUUID());
+            if (state == null || !state.autonomous || state.agentBusy) {
+                continue;
+            }
+
+            state.ticksSinceLastTurn++;
+            // Pace autonomous turns: run one every ~100 ticks (5 seconds).
+            if (state.ticksSinceLastTurn < 100) {
+                continue;
+            }
+            state.ticksSinceLastTurn = 0;
+            state.agentBusy = true;
+
+            // Capture what we need for the background task.
+            final Mannequin npc = mannequin;
+            final MinecraftServer finalServer = server;
+            net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+                try {
+                    runAutonomousTurn(finalServer, npc);
+                } finally {
+                    final NpcState s = STATES.get(npc.getUUID());
+                    if (s != null) {
+                        s.agentBusy = false;
+                    }
+                }
+            });
+        }
+    }
+
+    /**
+     * Runs one autonomous agent turn for an NPC (off the main thread). The NPC observes its
+     * surroundings and decides what to do; the agent loop executes any tool calls.
+     */
+    private static void runAutonomousTurn(final MinecraftServer server, final Mannequin npc) {
+        final NpcConfig config = NpcConfig.load(server);
+        if (!config.isConfigured()) {
+            return; // No LLM configured; skip silently.
+        }
+
+        final NpcAgent agent = new NpcAgent(server, npc, config, new com.example.aiplayer.llm.LlmClient());
+        // The NPC "thinks" about its current situation. A passive prompt keeps it acting on the
+        // world without requiring a player to speak.
+        final String prompt = "You are alone in the world right now. Observe your surroundings and decide "
+            + "what to do next. You may move, look around, build, gather, eat, or simply reflect. "
+            + "Act autonomously and stay in character.";
+        agent.runTurn(prompt);
     }
 }

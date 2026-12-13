@@ -79,6 +79,45 @@ public final class NpcData {
         return ItemStack.EMPTY;
     }
 
+    /**
+     * Adds an item stack to the NPC's inventory, merging into existing stacks where possible and
+     * filling empty slots. Returns the number of items that did NOT fit (0 = everything fit).
+     */
+    public static int addItem(final Mannequin npc, final ItemStack stack) {
+        ItemStack remaining = stack.copy();
+        if (remaining.isEmpty()) {
+            return 0;
+        }
+
+        // First pass: merge into existing stacks of the same item.
+        for (int slot = 0; slot < INVENTORY_SIZE && !remaining.isEmpty(); slot++) {
+            final ItemStack existing = getItem(npc, slot);
+            if (existing.isEmpty() || !ItemStack.isSameItem(existing, remaining)) {
+                continue;
+            }
+            final int space = existing.getMaxStackSize() - existing.getCount();
+            if (space <= 0) {
+                continue;
+            }
+            final int toAdd = Math.min(space, remaining.getCount());
+            existing.setCount(existing.getCount() + toAdd);
+            remaining.shrink(toAdd);
+            setItem(npc, slot, existing);
+        }
+
+        // Second pass: fill empty slots.
+        for (int slot = 0; slot < INVENTORY_SIZE && !remaining.isEmpty(); slot++) {
+            if (getItem(npc, slot).isEmpty()) {
+                final int toAdd = Math.min(remaining.getMaxStackSize(), remaining.getCount());
+                final ItemStack placed = remaining.copyWithCount(toAdd);
+                setItem(npc, slot, placed);
+                remaining.shrink(toAdd);
+            }
+        }
+
+        return remaining.getCount();
+    }
+
     /** Sets the item in the given inventory slot. */
     public static void setItem(final Mannequin npc, final int slot, final ItemStack stack) {
         final CompoundTag tag = getTag(npc);

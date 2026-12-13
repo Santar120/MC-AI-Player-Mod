@@ -141,6 +141,11 @@ The NPC behaves like a player in several ways:
   and hunger. In **hardcore** worlds, once it dies it is gone for good.
 - **Inventory:** each NPC has its own 36-slot inventory that persists with the entity (stored in the
   entity's `CUSTOM_DATA`, which Minecraft saves/loads automatically).
+- **Readable data folder:** each NPC's state is also mirrored to a readable JSON file at
+  `<world>/AI-player/<uuid>/data.json` (hunger, spawn point, inventory). The entity's `CUSTOM_DATA`
+  remains the source of truth; the JSON folder is for browsing/editing.
+- **Item pickup:** the NPC automatically picks up nearby dropped items into its inventory (within
+  about 1 block), merging stacks and filling empty slots. Items that don't fit stay on the ground.
 - **Chunk loading:** each NPC force-loads a radius of 10 chunks around itself so it stays active.
 
 ## Notes & Limitations
