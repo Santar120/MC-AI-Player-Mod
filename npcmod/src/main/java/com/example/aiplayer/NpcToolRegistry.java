@@ -734,6 +734,12 @@ public final class NpcToolRegistry {
                 return "Failed to place the block at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
             }
 
+            // Remember where the NPC is building: if it hasn't recorded a home yet, this placement
+            // becomes its home (so it can always find its way back to what it's building).
+            if (NpcData.getHome(npc) == null) {
+                NpcData.setHome(npc, target);
+            }
+
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }

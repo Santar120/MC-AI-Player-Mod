@@ -70,6 +70,10 @@ public final class NpcManager {
         // ---- Relationships / following ----
         /** The player UUID this NPC is following (set by the follow behavior or a friend relationship). */
         public UUID followTarget;
+
+        // ---- Auto bed-seeking ----
+        /** The bed position this NPC is walking to in order to sleep; null when not seeking a bed. */
+        public net.minecraft.core.BlockPos sleepTarget;
     }
 
     /** Number of chunks (radius) to force-load around each NPC. */
@@ -454,6 +458,8 @@ public final class NpcManager {
                 tickSmoothWalk(mannequin, state);
                 // Relationships: follow friends, and defend against enemies/attacks.
                 tickRelationships(mannequin, state, level);
+                // Auto bed-seeking: at night (or when tired), walk to a nearby bed and sleep.
+                tickBedSeeking(mannequin, state, level);
                 switch (state.behavior) {
                     case JUMP_IN_CIRCLES -> tickJumpInCircles(mannequin, state);
                     case WANDER -> tickWander(mannequin, state);
@@ -833,6 +839,151 @@ public final class NpcManager {
                 NpcData.addExhaustion(mannequin, 0.005F);
             }
         }
+    }
+
+    /**
+     * Auto bed-seeking: when it's night (or the NPC is tired / low on comfort), the NPC walks to a
+     * nearby bed and sleeps in it — so it doesn't just wander around in the dark. Once it reaches the
+     * bed it lies down and runs its sleep cycle (compaction + dream). If there's no bed nearby, it
+     * gives up seeking and wanders instead.
+     */
+    private static void tickBedSeeking(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        // Only autonomous NPCs auto-seek beds (so manual/behavior-driven NPCs aren't hijacked).
+        if (!state.autonomous) {
+            return;
+        }
+        // Already sleeping in a bed: nothing to do.
+        if (mannequin.isSleeping()) {
+            return;
+        }
+
+        // Decide whether the NPC wants to sleep: it's night, OR its comfort need is low.
+        final long dayTime = level.getOverworldClockTime() % 24000L;
+        final boolean isNight = dayTime >= 12000L;
+        final int comfort = NpcData.getComfort(mannequin);
+        final boolean wantsToSleep = isNight || comfort <= 6;
+        if (!wantsToSleep) {
+            state.sleepTarget = null;
+            return;
+        }
+
+        // If we already have a bed target, walk toward it; when close, lie down and sleep.
+        if (state.sleepTarget != null) {
+            final net.minecraft.world.phys.Vec3 bedCenter = net.minecraft.world.phys.Vec3.atCenterOf(state.sleepTarget);
+            final double distance = mannequin.position().distanceTo(bedCenter);
+            if (distance < 2.0) {
+                // Reached the bed: lie down and run the sleep cycle.
+                if (mannequin.startSleeping(state.sleepTarget)) {
+                    state.sleepTarget = null;
+                    // Run the sleep cycle (compaction + dream) off-thread.
+                    final MinecraftServer server = level.getServer();
+                    if (server != null) {
+                        final NpcConfig config = NpcConfig.load(server);
+                        if (config.isConfigured()) {
+                            final Mannequin npcRef = mannequin;
+                            net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+                                try {
+                                    new NpcCompaction(server, npcRef, config, new com.example.aiplayer.llm.LlmClient()).sleep();
+                                } catch (final Exception e) {
+                                    LOGGER.error("NPC {} failed to sleep in bed", npcRef.getUUID(), e);
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    // Bed became unavailable; clear the target and try again later.
+                    state.sleepTarget = null;
+                }
+                return;
+            }
+            // Walk toward the bed.
+            walkToward(mannequin, net.minecraft.world.phys.Vec3.atCenterOf(state.sleepTarget));
+            return;
+        }
+
+        // No target yet: prefer the NPC's remembered bed (so it always finds its way home), then its
+        // remembered home, then any nearby bed. This is the persistent "where I live" memory.
+        net.minecraft.core.BlockPos bed = NpcData.getBed(mannequin);
+        if (bed == null || level.getBlockState(bed).getBlock() != net.minecraft.world.level.block.Blocks.AIR
+                || !(level.getBlockState(bed).getBlock() instanceof net.minecraft.world.level.block.BedBlock)) {
+            // Remembered bed is gone or invalid; fall back to home, then a nearby scan.
+            bed = null;
+        }
+        if (bed == null) {
+            final net.minecraft.core.BlockPos home = NpcData.getHome(mannequin);
+            if (home != null) {
+                // Look for a bed near the remembered home.
+                bed = findNearbyBed(mannequin, level, home, 8);
+            }
+        }
+        if (bed == null) {
+            bed = findNearbyBed(mannequin, level, 16);
+        }
+        if (bed != null) {
+            state.sleepTarget = bed;
+            // Remember this bed as "my bed" so the NPC can find it again later.
+            NpcData.setBed(mannequin, bed);
+        }
+    }
+
+    /**
+     * Walks the NPC toward a target position (used for bed-seeking). Adds a little exhaustion for the
+     * effort, like other movement.
+     */
+    private static void walkToward(final Mannequin mannequin, final net.minecraft.world.phys.Vec3 target) {
+        final double dx = target.x - mannequin.getX();
+        final double dz = target.z - mannequin.getZ();
+        final double len = Math.sqrt(dx * dx + dz * dz);
+        if (len > 0.001) {
+            final double speed = 0.25;
+            mannequin.setDeltaMovement((dx / len) * speed, mannequin.getDeltaMovement().y, (dz / len) * speed);
+            final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
+            mannequin.setYRot(yaw);
+            mannequin.setYBodyRot(yaw);
+            mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
+            NpcData.addExhaustion(mannequin, 0.005F);
+        }
+    }
+
+    /**
+     * Finds a nearby unoccupied bed within the given radius, or null if there is none.
+     */
+    private static net.minecraft.core.BlockPos findNearbyBed(final Mannequin mannequin, final ServerLevel level, final int radius) {
+        final net.minecraft.core.BlockPos origin = mannequin.blockPosition();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                    final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                    if (state.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+                        && !state.getValue(net.minecraft.world.level.block.BedBlock.OCCUPIED)) {
+                        return pos;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Finds an unoccupied bed within the given radius of a specific center position (used to look for
+     * a bed near the NPC's remembered home). Returns null if there is none.
+     */
+    private static net.minecraft.core.BlockPos findNearbyBed(final Mannequin mannequin, final ServerLevel level,
+                                                             final net.minecraft.core.BlockPos center, final int radius) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    final net.minecraft.core.BlockPos pos = center.offset(dx, dy, dz);
+                    final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                    if (state.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+                        && !state.getValue(net.minecraft.world.level.block.BedBlock.OCCUPIED)) {
+                        return pos;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**

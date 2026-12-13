@@ -26,6 +26,12 @@ public final class NpcData {
     private static final String TAG_GROW = "NpcGrow";
     private static final String TAG_COMFORT = "NpcComfort";
     private static final String TAG_SOCIAL = "NpcSocial";
+    private static final String TAG_HOME_X = "NpcHomeX";
+    private static final String TAG_HOME_Y = "NpcHomeY";
+    private static final String TAG_HOME_Z = "NpcHomeZ";
+    private static final String TAG_BED_X = "NpcBedX";
+    private static final String TAG_BED_Y = "NpcBedY";
+    private static final String TAG_BED_Z = "NpcBedZ";
 
     /** Survival-style inventory size (36 slots, like a player). */
     public static final int INVENTORY_SIZE = 36;
@@ -225,6 +231,44 @@ public final class NpcData {
         tag.putInt(TAG_SPAWN_X, pos.getX());
         tag.putInt(TAG_SPAWN_Y, pos.getY());
         tag.putInt(TAG_SPAWN_Z, pos.getZ());
+        setTag(npc, tag);
+    }
+
+    // ---- Home & bed (persistent "where I live" memory) ----
+
+    /** Returns the NPC's remembered home position, or null if it hasn't recorded one. */
+    public static BlockPos getHome(final Mannequin npc) {
+        final CompoundTag tag = getTag(npc);
+        if (tag.contains(TAG_HOME_X)) {
+            return new BlockPos(tag.getIntOr(TAG_HOME_X, 0), tag.getIntOr(TAG_HOME_Y, 0), tag.getIntOr(TAG_HOME_Z, 0));
+        }
+        return null;
+    }
+
+    /** Records the NPC's home position (the house it built). */
+    public static void setHome(final Mannequin npc, final BlockPos pos) {
+        final CompoundTag tag = getTag(npc);
+        tag.putInt(TAG_HOME_X, pos.getX());
+        tag.putInt(TAG_HOME_Y, pos.getY());
+        tag.putInt(TAG_HOME_Z, pos.getZ());
+        setTag(npc, tag);
+    }
+
+    /** Returns the NPC's remembered bed position, or null if it hasn't recorded one. */
+    public static BlockPos getBed(final Mannequin npc) {
+        final CompoundTag tag = getTag(npc);
+        if (tag.contains(TAG_BED_X)) {
+            return new BlockPos(tag.getIntOr(TAG_BED_X, 0), tag.getIntOr(TAG_BED_Y, 0), tag.getIntOr(TAG_BED_Z, 0));
+        }
+        return null;
+    }
+
+    /** Records the NPC's bed position (so it can always find its way back to sleep). */
+    public static void setBed(final Mannequin npc, final BlockPos pos) {
+        final CompoundTag tag = getTag(npc);
+        tag.putInt(TAG_BED_X, pos.getX());
+        tag.putInt(TAG_BED_Y, pos.getY());
+        tag.putInt(TAG_BED_Z, pos.getZ());
         setTag(npc, tag);
     }
 

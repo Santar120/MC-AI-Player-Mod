@@ -274,6 +274,22 @@ public final class NpcAgent {
                 .append(". You can converse with them, trade items, or build together — they are like-minded beings like you.\n");
         }
 
+        // Home & bed memory, so the NPC knows where it lives and can always find its way home.
+        final net.minecraft.core.BlockPos home = NpcData.getHome(npc);
+        final net.minecraft.core.BlockPos bed = NpcData.getBed(npc);
+        if (home != null || bed != null) {
+            sb.append("Your home: ");
+            if (home != null) {
+                sb.append("around (" + home.getX() + ", " + home.getY() + ", " + home.getZ() + ")");
+            } else {
+                sb.append("(not yet recorded)");
+            }
+            if (bed != null) {
+                sb.append(", your bed at (" + bed.getX() + ", " + bed.getY() + ", " + bed.getZ() + ")");
+            }
+            sb.append(". You can return home to rest and be safe.\n");
+        }
+
         // Time-of-day awareness, so the NPC knows whether it is day or night (e.g. to shelter at night).
         sb.append(describeTimeOfDay()).append("\n");
         sb.append("\n");
