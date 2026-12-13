@@ -633,35 +633,35 @@ public final class NpcCommand {
 
     // ---- Tab-completion suggestions for selectable options ----
 
-    /** Suggests the valid config keys for /ai-player config set <key>. */
-    private static final SuggestionProvider<CommandSourceStack> SUGGEST_CONFIG_KEYS = (ctx, builder) -> {
-        for (final String key : new String[] {"baseurl", "apikey", "model", "sleepthreshold", "maxtokens", "debugticks", "parallellm"}) {
-            builder.suggest(key);
-        }
-        return builder.buildFuture();
-    };
+    /**
+     * Suggests the valid config keys for /ai-player config set <key>. Wrapped as a CustomSuggestion
+     * (via toBrigadier) because Minecraft 26.4's command system rejects raw lambda suggestion
+     * providers — they must be CustomSuggestion instances.
+     */
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_CONFIG_KEYS =
+        suggestKeys(new String[] {"baseurl", "apikey", "model", "sleepthreshold", "maxtokens", "debugticks", "parallellm"});
 
     /** Suggests the 24 personality types for /ai-player spawn <name> <personality>. */
-    private static final SuggestionProvider<CommandSourceStack> SUGGEST_PERSONALITIES = (ctx, builder) -> {
-        for (final String personality : NpcPersonality.ALL) {
-            builder.suggest(personality);
-        }
-        return builder.buildFuture();
-    };
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_PERSONALITIES =
+        suggestKeys(NpcPersonality.ALL.toArray(new String[0]));
 
     /** Suggests true/false for the grow argument. */
-    private static final SuggestionProvider<CommandSourceStack> SUGGEST_GROW = (ctx, builder) -> {
-        builder.suggest("true");
-        builder.suggest("false");
-        return builder.buildFuture();
-    };
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_GROW = suggestKeys(new String[] {"true", "false"});
 
-    /** Suggests common values for a config key (e.g. true/false for debugticks, numbers for parallels). */
-    private static CompletableFuture<Suggestions> suggestConfigValue(final CommandContext<CommandSourceStack> ctx, final SuggestionsBuilder builder) {
-        // The value argument is greedy, so we can't easily know the key here; suggest the common
-        // boolean/number options that apply across keys.
-        builder.suggest("true");
-        builder.suggest("false");
-        return builder.buildFuture();
+    /**
+     * Builds a suggestion provider that suggests the given fixed set of options. Uses a
+     * ServerOnlyCustomSuggestion wrapped via toBrigadier() so it's compatible with Minecraft 26.4's
+     * command system (which rejects raw lambda SuggestionProviders).
+     */
+    private static SuggestionProvider<CommandSourceStack> suggestKeys(final String[] options) {
+        final net.minecraft.commands.suggestions.ServerOnlyCustomSuggestion suggestion =
+            (server, ctx, builder) -> {
+                for (final String option : options) {
+                    builder.suggest(option);
+                }
+                return builder.buildFuture();
+            };
+        return suggestion.toBrigadier();
     }
+
 }
