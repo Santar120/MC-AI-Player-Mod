@@ -423,10 +423,16 @@ public final class NpcManager {
             final int originalCount = stack.getCount();
             final int leftover = NpcData.addItem(mannequin, stack);
             if (leftover <= 0) {
+                // Send the "take item" packet to tracking players so the client plays the familiar
+                // item-pickup sound (vanilla plays it from this packet; our custom pickup path would
+                // otherwise be silent).
+                sendTakeItemPacket(level, itemEntity, mannequin, originalCount);
                 itemEntity.discard();
                 pickedUpAny = true;
             } else if (leftover < originalCount) {
                 // Partially picked up: shrink the dropped stack to what remains.
+                final int taken = originalCount - leftover;
+                sendTakeItemPacket(level, itemEntity, mannequin, taken);
                 itemEntity.setItem(stack.copyWithCount(leftover));
                 pickedUpAny = true;
             }
@@ -434,6 +440,21 @@ public final class NpcManager {
         // Mirror the updated inventory to the readable JSON folder.
         if (pickedUpAny && level.getServer() != null) {
             NpcFileStorage.save(level.getServer(), mannequin);
+        }
+    }
+
+    /**
+     * Sends the ClientboundTakeItemEntityPacket to players tracking the NPC, which makes the client
+     * play the item-pickup sound and animate the item flying into the NPC's inventory — the same
+     * feedback a player gets when picking something up.
+     */
+    private static void sendTakeItemPacket(final ServerLevel level, final ItemEntity itemEntity, final Mannequin mannequin, final int amount) {
+        try {
+            final net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket packet =
+                new net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket(itemEntity.getId(), mannequin.getId(), amount);
+            level.getChunkSource().sendToTrackingPlayers(mannequin, packet);
+        } catch (final RuntimeException ignored) {
+            // If the packet can't be sent (e.g. entity not tracked), just skip the sound.
         }
     }
 
