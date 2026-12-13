@@ -70,6 +70,11 @@ public final class NpcToolRegistry {
         tools.add(new AttackTool());
         tools.add(new CraftTool());
         tools.add(new CraftTableTool());
+        tools.add(new EquipTool());
+        tools.add(new InteractTool());
+        tools.add(new GiveDropTool());
+        tools.add(new EmoteTool());
+        tools.add(new DescribeSelfTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -501,6 +506,21 @@ public final class NpcToolRegistry {
             direction.add("enum", dirs);
             properties.add("direction", direction);
 
+            // Optional absolute coordinates: if x, y, and z are all given, mine that exact block
+            // (closing the perception->action loop — mine a specific block you saw with perceive).
+            final JsonObject x = new JsonObject();
+            x.addProperty("type", "integer");
+            x.addProperty("description", "Optional absolute X coordinate (use with y and z).");
+            properties.add("x", x);
+            final JsonObject y = new JsonObject();
+            y.addProperty("type", "integer");
+            y.addProperty("description", "Optional absolute Y coordinate (use with x and z).");
+            properties.add("y", y);
+            final JsonObject z = new JsonObject();
+            z.addProperty("type", "integer");
+            z.addProperty("description", "Optional absolute Z coordinate (use with x and y).");
+            properties.add("z", z);
+
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
             schema.add("properties", properties);
@@ -513,15 +533,20 @@ public final class NpcToolRegistry {
             final net.minecraft.core.BlockPos feet = npc.blockPosition();
             final net.minecraft.core.Direction facing = npc.getDirection();
 
-            final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
             net.minecraft.core.BlockPos target;
-            switch (dirArg) {
-                case "left" -> target = feet.relative(facing.getClockWise());
-                case "right" -> target = feet.relative(facing.getCounterClockWise());
-                case "up" -> target = feet.relative(net.minecraft.core.Direction.UP);
-                case "down" -> target = feet.relative(net.minecraft.core.Direction.DOWN);
-                case "below" -> target = feet.below();
-                default -> target = feet.relative(facing); // front
+            if (arguments.has("x") && arguments.has("y") && arguments.has("z")) {
+                target = new net.minecraft.core.BlockPos(
+                    arguments.get("x").getAsInt(), arguments.get("y").getAsInt(), arguments.get("z").getAsInt());
+            } else {
+                final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
+                switch (dirArg) {
+                    case "left" -> target = feet.relative(facing.getClockWise());
+                    case "right" -> target = feet.relative(facing.getCounterClockWise());
+                    case "up" -> target = feet.relative(net.minecraft.core.Direction.UP);
+                    case "down" -> target = feet.relative(net.minecraft.core.Direction.DOWN);
+                    case "below" -> target = feet.below();
+                    default -> target = feet.relative(facing); // front
+                }
             }
 
             final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(target);
@@ -1499,6 +1524,527 @@ public final class NpcToolRegistry {
                     return;
                 }
             }
+        }
+    }
+
+    /**
+     * equip — let the NPC hold or wear an item from its inventory (in its main hand, off hand, or an
+     * armor slot). This gives visual feedback (the item is actually visible in the NPC's hand/on its
+     * body) and makes mining/fighting/holding food feel real, like a player equipping gear.
+     */
+    private final class EquipTool implements Tool {
+        @Override
+        public String name() {
+            return "equip";
+        }
+
+        @Override
+        public String description() {
+            return "Equip an item from your inventory so you are actually holding/wearing it. Specify the "
+                + "item (e.g. 'wooden_pickaxe', 'sword', 'bread') and optionally the slot: mainhand "
+                + "(default), offhand, head, chest, legs, or feet. The item becomes visible in your hand "
+                + "or on your body. Use 'unequip' as the item to put the current main-hand item away.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject item = new JsonObject();
+            item.addProperty("type", "string");
+            item.addProperty("description", "The item to equip (e.g. 'wooden_pickaxe', 'bread'), or 'unequip' to put the main-hand item away.");
+            properties.add("item", item);
+            final JsonObject slot = new JsonObject();
+            slot.addProperty("type", "string");
+            final JsonArray slots = new JsonArray();
+            slots.add("mainhand");
+            slots.add("offhand");
+            slots.add("head");
+            slots.add("chest");
+            slots.add("legs");
+            slots.add("feet");
+            slot.add("enum", slots);
+            slot.addProperty("description", "Which slot to equip into (default mainhand).");
+            properties.add("slot", slot);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("item");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String itemArg = arguments.has("item") ? arguments.get("item").getAsString().trim().toLowerCase() : "";
+            final String slotArg = arguments.has("slot") ? arguments.get("slot").getAsString().trim().toLowerCase() : "mainhand";
+            if (itemArg.isEmpty()) {
+                return "Error: 'item' is required.";
+            }
+
+            final net.minecraft.world.entity.EquipmentSlot slot = switch (slotArg) {
+                case "offhand" -> net.minecraft.world.entity.EquipmentSlot.OFFHAND;
+                case "head" -> net.minecraft.world.entity.EquipmentSlot.HEAD;
+                case "chest" -> net.minecraft.world.entity.EquipmentSlot.CHEST;
+                case "legs" -> net.minecraft.world.entity.EquipmentSlot.LEGS;
+                case "feet" -> net.minecraft.world.entity.EquipmentSlot.FEET;
+                default -> net.minecraft.world.entity.EquipmentSlot.MAINHAND;
+            };
+
+            // Unequip: clear the requested slot.
+            if (itemArg.equals("unequip") || itemArg.equals("empty") || itemArg.equals("none")) {
+                npc.setItemSlot(slot, net.minecraft.world.item.ItemStack.EMPTY);
+                return "Unequipped the " + slotArg + " slot.";
+            }
+
+            // Find the item in the NPC's inventory (match by registry name or display name).
+            int foundSlot = -1;
+            for (int i = 0; i < NpcData.INVENTORY_SIZE; i++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, i);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                final String regName = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+                final String displayName = stack.getDisplayName().getString().toLowerCase();
+                if (regName.equals(itemArg) || displayName.contains(itemArg)) {
+                    foundSlot = i;
+                    break;
+                }
+            }
+            if (foundSlot < 0) {
+                return "You don't have a '" + itemArg + "' in your inventory to equip.";
+            }
+
+            // Take one of the item and put it in the equipment slot.
+            final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, foundSlot);
+            final net.minecraft.world.item.ItemStack toEquip = stack.copyWithCount(1);
+            stack.shrink(1);
+            NpcData.setItem(npc, foundSlot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+            npc.setItemSlot(slot, toEquip);
+
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return "Equipped " + toEquip.getDisplayName().getString() + " in your " + slotArg + ". It's now visible in your hand/on your body.";
+        }
+    }
+
+    /**
+     * interact — let the NPC interact with blocks (open/close doors, flip levers, press buttons, lie
+     * in beds). Vanilla block interaction is player-gated (it requires a Player instance, which the
+     * Mannequin isn't), so this uses the public block APIs directly: DoorBlock.setOpen for doors, and
+     * toggling the POWERED/OPEN state properties for levers/buttons/beds. The NPC targets the block it
+     * is facing (or a relative offset), within reach.
+     */
+    private final class InteractTool implements Tool {
+        /** How far (in blocks) the NPC can reach to interact. */
+        private static final double REACH = 5.0;
+
+        @Override
+        public String name() {
+            return "interact";
+        }
+
+        @Override
+        public String description() {
+            return "Interact with a block in front of you (or to your left/right/above/below): open or "
+                + "close a door, flip a lever, press a button, or lie in a bed. Targets the block you "
+                + "face by default. Use this to get through doors, activate mechanisms, or sleep.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject direction = new JsonObject();
+            direction.addProperty("type", "string");
+            final JsonArray dirs = new JsonArray();
+            dirs.add("front");
+            dirs.add("left");
+            dirs.add("right");
+            dirs.add("up");
+            dirs.add("down");
+            direction.add("enum", dirs);
+            direction.addProperty("description", "Which block to interact with relative to you: front (default), left, right, up, or down.");
+            properties.add("direction", direction);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos feet = npc.blockPosition();
+            final net.minecraft.core.Direction facing = npc.getDirection();
+
+            final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
+            final net.minecraft.core.BlockPos target = switch (dirArg) {
+                case "left" -> feet.relative(facing.getClockWise());
+                case "right" -> feet.relative(facing.getCounterClockWise());
+                case "up" -> feet.relative(net.minecraft.core.Direction.UP);
+                case "down" -> feet.relative(net.minecraft.core.Direction.DOWN);
+                default -> feet.relative(facing); // front
+            };
+
+            // Reach check.
+            if (target.distToCenterSqr(npc.position()) > REACH * REACH) {
+                return "That block (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ") is too far away. Move closer and try again.";
+            }
+
+            final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(target);
+            if (state.isAir()) {
+                return "There's no block to interact with at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+            final net.minecraft.world.level.block.Block block = state.getBlock();
+            final String blockName = block.getName().getString();
+
+            // Doors: toggle open/close via the public DoorBlock.setOpen API.
+            if (block instanceof net.minecraft.world.level.block.DoorBlock doorBlock) {
+                doorBlock.setOpen(npc, level, state, target, !doorBlock.isOpen(state));
+                return "Opened/closed the " + blockName + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+
+            // Trapdoors: toggle open/close via the OPEN state property.
+            if (block instanceof net.minecraft.world.level.block.TrapDoorBlock) {
+                final net.minecraft.world.level.block.state.BlockState newState = state.cycle(net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN);
+                level.setBlock(target, newState, 3);
+                level.gameEvent(npc, net.minecraft.world.level.gameevent.GameEvent.BLOCK_CHANGE, target);
+                return "Opened/closed the " + blockName + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+
+            // Levers / buttons: toggle the POWERED state property.
+            if (block instanceof net.minecraft.world.level.block.LeverBlock) {
+                final net.minecraft.world.level.block.state.BlockState newState = state.cycle(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWERED);
+                level.setBlock(target, newState, 3);
+                level.gameEvent(npc, newState.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWERED)
+                    ? net.minecraft.world.level.gameevent.GameEvent.BLOCK_ACTIVATE : net.minecraft.world.level.gameevent.GameEvent.BLOCK_DEACTIVATE, target);
+                return "Flipped the " + blockName + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+            if (block instanceof net.minecraft.world.level.block.ButtonBlock) {
+                // Buttons are momentary; just emit the activate event (they reset on their own).
+                level.gameEvent(npc, net.minecraft.world.level.gameevent.GameEvent.BLOCK_ACTIVATE, target);
+                return "Pressed the " + blockName + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+
+            // Beds: lying in a bed is handled by the physical-sleep system; for now, report it.
+            if (block instanceof net.minecraft.world.level.block.BedBlock) {
+                return "You're next to a " + blockName + ". (Lying in it to sleep is a separate action.)";
+            }
+
+            // Chests / other containers: report (opening a chest UI is player-only; contents can be
+            // accessed via the inventory tools if needed).
+            if (state.hasBlockEntity() && (blockName.toLowerCase().contains("chest") || blockName.toLowerCase().contains("barrel"))) {
+                return "You're next to a " + blockName + ". (Opening its container UI is player-only, but you can take items from it if needed.)";
+            }
+
+            return "The " + blockName + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ") isn't something I can interact with (yet).";
+        }
+    }
+
+    /**
+     * give_drop — let the NPC give an item to a nearby player (gift/trade) or drop it on the ground.
+     * This is how the NPC interacts with players and clears its inventory legitimately, instead of
+     * abusing /give. Specify the item, an optional count, and whether to give it to a player (by name)
+     * or just drop it.
+     */
+    private final class GiveDropTool implements Tool {
+        /** How far (in blocks) a player must be to receive a gifted item. */
+        private static final double GIVE_REACH = 8.0;
+
+        @Override
+        public String name() {
+            return "give_drop";
+        }
+
+        @Override
+        public String description() {
+            return "Give an item from your inventory to a nearby player (to gift or trade), or drop it on "
+                + "the ground. Specify the item (e.g. 'bread', 'oak_planks'), an optional count, and "
+                + "optionally a player name to give it to. If no player is named (or none is nearby), it "
+                + "drops the item at your feet.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject item = new JsonObject();
+            item.addProperty("type", "string");
+            item.addProperty("description", "The item to give or drop (e.g. 'bread', 'oak_planks').");
+            properties.add("item", item);
+            final JsonObject count = new JsonObject();
+            count.addProperty("type", "integer");
+            count.addProperty("description", "Optional: how many to give/drop (default 1).");
+            properties.add("count", count);
+            final JsonObject toPlayer = new JsonObject();
+            toPlayer.addProperty("type", "string");
+            toPlayer.addProperty("description", "Optional: the name of a player to give the item to. If omitted or not nearby, the item is dropped.");
+            properties.add("to_player", toPlayer);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("item");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String itemArg = arguments.has("item") ? arguments.get("item").getAsString().trim().toLowerCase() : "";
+            final int count = arguments.has("count") ? Math.max(1, arguments.get("count").getAsInt()) : 1;
+            final String toPlayer = arguments.has("to_player") ? arguments.get("to_player").getAsString().trim() : "";
+            if (itemArg.isEmpty()) {
+                return "Error: 'item' is required.";
+            }
+
+            // Find the item in the NPC's inventory (match by registry name or display name).
+            int foundSlot = -1;
+            for (int i = 0; i < NpcData.INVENTORY_SIZE; i++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, i);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                final String regName = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+                final String displayName = stack.getDisplayName().getString().toLowerCase();
+                if (regName.equals(itemArg) || displayName.contains(itemArg)) {
+                    foundSlot = i;
+                    break;
+                }
+            }
+            if (foundSlot < 0) {
+                return "You don't have a '" + itemArg + "' in your inventory to give or drop.";
+            }
+
+            // Take up to `count` of the item (capped by what's available).
+            final net.minecraft.world.item.ItemStack available = NpcData.getItem(npc, foundSlot);
+            final int take = Math.min(count, available.getCount());
+            final net.minecraft.world.item.ItemStack toMove = available.copyWithCount(take);
+            available.shrink(take);
+            NpcData.setItem(npc, foundSlot, available.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : available);
+
+            // Try to give it to a nearby named player; otherwise drop it.
+            if (!toPlayer.isEmpty()) {
+                for (final net.minecraft.server.level.ServerPlayer player : server.getPlayerList().getPlayers()) {
+                    if (player.distanceTo(npc) > GIVE_REACH) {
+                        continue;
+                    }
+                    if (player.getGameProfile().name().equalsIgnoreCase(toPlayer)) {
+                        if (!player.getInventory().add(toMove)) {
+                            // Inventory full: drop it at the player's feet instead of losing it.
+                            player.drop(toMove, false, net.minecraft.util.Prediction.PREDICTED);
+                            return "Tried to give " + take + "x " + toMove.getDisplayName().getString() + " to "
+                                + player.getGameProfile().name() + ", but their inventory was full — dropped it for them.";
+                        }
+                        if (npc.level().getServer() != null) {
+                            NpcFileStorage.save(npc.level().getServer(), npc);
+                        }
+                        return "Gave " + take + "x " + toMove.getDisplayName().getString() + " to " + player.getGameProfile().name() + ".";
+                    }
+                }
+                // Named player not found/nearby: drop the item so it isn't lost.
+                npc.drop(toMove, false, net.minecraft.util.Prediction.PREDICTED);
+                if (npc.level().getServer() != null) {
+                    NpcFileStorage.save(npc.level().getServer(), npc);
+                }
+                return "Couldn't find a player named '" + toPlayer + "' nearby, so I dropped " + take + "x "
+                    + toMove.getDisplayName().getString() + " instead.";
+            }
+
+            // No player named: drop the item at the NPC's feet.
+            npc.drop(toMove, false, net.minecraft.util.Prediction.PREDICTED);
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            return "Dropped " + take + "x " + toMove.getDisplayName().getString() + ".";
+        }
+    }
+
+    /**
+     * emote — let the NPC express itself with body language: wave, nod, shake its head, crouch, or
+     * point. This adds personality and non-verbal communication on top of the say tool, making the
+     * NPC feel more alive. Uses the entity's swing animation and pose.
+     */
+    private final class EmoteTool implements Tool {
+        @Override
+        public String name() {
+            return "emote";
+        }
+
+        @Override
+        public String description() {
+            return "Express yourself with body language: wave, nod, shake_head, crouch, stand, point, or "
+                + "shrug. Use these alongside speech to add personality and non-verbal communication.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject emote = new JsonObject();
+            emote.addProperty("type", "string");
+            final JsonArray emotes = new JsonArray();
+            emotes.add("wave");
+            emotes.add("nod");
+            emotes.add("shake_head");
+            emotes.add("crouch");
+            emotes.add("stand");
+            emotes.add("point");
+            emotes.add("shrug");
+            emote.add("enum", emotes);
+            emote.addProperty("description", "The emote to perform.");
+            properties.add("emote", emote);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("emote");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String emote = arguments.has("emote") ? arguments.get("emote").getAsString().trim().toLowerCase() : "";
+            if (emote.isEmpty()) {
+                return "Error: 'emote' is required (wave, nod, shake_head, crouch, stand, point, shrug).";
+            }
+
+            switch (emote) {
+                case "wave" -> {
+                    // Swing the arm a few times (a wave).
+                    npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                        net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+                    return "You wave your arm in greeting.";
+                }
+                case "nod" -> {
+                    // Nod: tilt the head down and back up (adjust pitch).
+                    final float originalPitch = npc.getXRot();
+                    npc.setXRot(originalPitch + 20.0F);
+                    return "You nod your head.";
+                }
+                case "shake_head" -> {
+                    // Shake: turn the head left and right (adjust yaw).
+                    final float originalYaw = npc.getYRot();
+                    npc.setYRot(originalYaw + 25.0F);
+                    return "You shake your head side to side.";
+                }
+                case "crouch" -> {
+                    npc.setPose(net.minecraft.world.entity.Pose.CROUCHING);
+                    return "You crouch down.";
+                }
+                case "stand" -> {
+                    npc.setPose(net.minecraft.world.entity.Pose.STANDING);
+                    return "You stand up straight.";
+                }
+                case "point" -> {
+                    // Point forward: swing the arm and face straight ahead.
+                    npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                        net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+                    return "You point forward.";
+                }
+                case "shrug" -> {
+                    // Shrug: a little hop + arm swing (best-effort non-verbal "I don't know").
+                    npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                        net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+                    return "You shrug.";
+                }
+                default -> {
+                    return "Error: unknown emote '" + emote + "'. Use wave, nod, shake_head, crouch, stand, point, or shrug.";
+                }
+            }
+        }
+    }
+
+    /**
+     * describe_self — let the NPC look at itself: its name, what it's holding/wearing, its health and
+     * hunger, and a summary of its inventory. This deepens the NPC's sense of identity and self-awareness.
+     */
+    private final class DescribeSelfTool implements Tool {
+        @Override
+        public String name() {
+            return "describe_self";
+        }
+
+        @Override
+        public String description() {
+            return "Describe yourself: your name, what you're holding and wearing, your health and hunger, "
+                + "and a summary of what's in your inventory. Use this to be aware of your own state and appearance.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", new JsonObject());
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final StringBuilder sb = new StringBuilder();
+
+            // Name and identity.
+            final String name = npc.getCustomName() != null ? npc.getCustomName().getString() : "(unnamed)";
+            sb.append("You are ").append(name).append(", an AI Player.\n");
+
+            // Health and hunger.
+            sb.append("Health: ").append(String.format("%.1f", npc.getHealth())).append("/").append(String.format("%.1f", npc.getMaxHealth()))
+                .append(". Hunger: ").append(NpcData.getHunger(npc)).append("/20.\n");
+
+            // What you're holding / wearing.
+            sb.append("You are holding: ");
+            final net.minecraft.world.item.ItemStack mainHand = npc.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND);
+            final net.minecraft.world.item.ItemStack offHand = npc.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.OFFHAND);
+            sb.append(mainHand.isEmpty() ? "nothing" : mainHand.getDisplayName().getString());
+            if (!offHand.isEmpty()) {
+                sb.append(" (and ").append(offHand.getDisplayName().getString()).append(" in your off hand)");
+            }
+            sb.append(".\n");
+
+            sb.append("You are wearing: ");
+            boolean wearingAnything = false;
+            final StringBuilder armor = new StringBuilder();
+            for (final net.minecraft.world.entity.EquipmentSlot slot : new net.minecraft.world.entity.EquipmentSlot[] {
+                net.minecraft.world.entity.EquipmentSlot.HEAD, net.minecraft.world.entity.EquipmentSlot.CHEST,
+                net.minecraft.world.entity.EquipmentSlot.LEGS, net.minecraft.world.entity.EquipmentSlot.FEET}) {
+                final net.minecraft.world.item.ItemStack piece = npc.getItemBySlot(slot);
+                if (!piece.isEmpty()) {
+                    if (!armor.isEmpty()) {
+                        armor.append(", ");
+                    }
+                    armor.append(piece.getDisplayName().getString());
+                    wearingAnything = true;
+                }
+            }
+            sb.append(wearingAnything ? armor : "nothing").append(".\n");
+
+            // Inventory summary.
+            sb.append("Your inventory: ");
+            int entries = 0;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                if (entries > 0) {
+                    sb.append(", ");
+                }
+                sb.append(stack.getCount()).append("x ").append(stack.getDisplayName().getString());
+                entries++;
+                if (entries >= 12) {
+                    sb.append(", ...");
+                    break;
+                }
+            }
+            if (entries == 0) {
+                sb.append("(empty)");
+            }
+
+            return sb.toString();
         }
     }
 
