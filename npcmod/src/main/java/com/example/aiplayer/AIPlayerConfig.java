@@ -85,13 +85,17 @@ public final class AIPlayerConfig {
         }
         try {
             final NpcConfig config = NpcConfig.load(server);
-            if (BASE_URL.get() != null) {
+            // Only apply GUI values that are actually SET (non-empty). The GUI config starts with empty
+            // defaults, and blindly copying those would wipe out a working runtime config (e.g. a
+            // baseUrl/model set via /ai-player config set), making the AI stop running. So we only
+            // overwrite a field when the GUI has a non-empty value for it.
+            if (isSet(BASE_URL.get())) {
                 config.setBaseUrl(BASE_URL.get());
             }
-            if (API_KEY.get() != null) {
+            if (isSet(API_KEY.get())) {
                 config.setApiKey(API_KEY.get());
             }
-            if (MODEL.get() != null) {
+            if (isSet(MODEL.get())) {
                 config.setModel(MODEL.get());
             }
             if (SLEEP_THRESHOLD.get() != null) {
@@ -110,5 +114,10 @@ public final class AIPlayerConfig {
         } catch (final RuntimeException ignored) {
             // Sync is best-effort; the runtime config remains whatever it was.
         }
+    }
+
+    /** Returns true if a string config value is set (non-null and non-blank). */
+    private static boolean isSet(final String value) {
+        return value != null && !value.trim().isEmpty();
     }
 }
