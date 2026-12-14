@@ -67,10 +67,12 @@ public final class AIPlayerConfig {
      * Called once during mod construction.
      */
     public static void register(final ModContainer container) {
-        // Use a distinct config file name ("aiplayer-settings") so it doesn't collide with the
-        // "aiplayer/" folder that holds the per-NPC JSON data — Forge's config loader would otherwise
-        // try to parse that folder as a config file and crash with "No suitable format for aiplayer".
-        container.addConfig(new ModConfig(ModConfig.Type.COMMON, SPEC, container, "aiplayer-settings"));
+        // Use a distinct config file name ("aiplayer-settings.toml") so it doesn't collide with the
+        // "aiplayer/" folder that holds the per-NPC JSON data. IMPORTANT: the fileName must include the
+        // ".toml" extension — Forge uses a custom fileName as-is (it does NOT append the extension), so
+        // omitting it makes the config loader fail with "No suitable format" (it can't infer a format
+        // from a name with no extension).
+        container.addConfig(new ModConfig(ModConfig.Type.COMMON, SPEC, container, "aiplayer-settings.toml"));
     }
 
     /**
