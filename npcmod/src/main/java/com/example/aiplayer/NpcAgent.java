@@ -438,6 +438,16 @@ public final class NpcAgent {
      * Estimates the context-window usage (0-100) of the current session, for the sleep gate.
      */
     public int estimateContextUsage() {
+        final int[] usage = computeContextUsage();
+        return usage[2]; // percentage
+    }
+
+    /**
+     * Computes the NPC's context usage in detail: [usedTokens, windowTokens, percentage]. The window
+     * is the base 8192-token fallback divided by the parallel_llm setting (so with 4 parallel, each
+     * NPC effectively gets 1/4 of the window). Used for the debug-tick display and the sleep gate.
+     */
+    public int[] computeContextUsage() {
         final List<NpcSession> session = NpcSession.load(server, npc.getUUID());
         int chars = 0;
         for (final NpcSession msg : session) {
@@ -457,6 +467,7 @@ public final class NpcAgent {
             // Fall back to the full window if the config can't be read.
         }
         final int usedTokens = estimateTokens(String.valueOf(chars));
-        return Math.min(100, (usedTokens * 100) / windowTokens);
+        final int percentage = Math.min(100, (usedTokens * 100) / windowTokens);
+        return new int[] {usedTokens, windowTokens, percentage};
     }
 }

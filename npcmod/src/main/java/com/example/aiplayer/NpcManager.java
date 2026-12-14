@@ -430,8 +430,18 @@ public final class NpcManager {
         }
     }
 
+    /** Whether the GUI config has been synced into the runtime config on this server session. */
+    private static boolean configSynced = false;
+
     @SubscribeEvent
     static void onServerTick(final TickEvent.ServerTickEvent.Pre event) {
+        // On the first server tick, sync the in-game GUI config (Forge config) into the runtime
+        // NpcConfig JSON, so whatever the user set in the mod settings screen is what the mod uses.
+        if (!configSynced) {
+            configSynced = true;
+            AIPlayerConfig.syncToRuntime(event.server());
+        }
+
         // Periodically re-scan for AI Player entities that exist in the world but aren't in our
         // in-memory state map. This happens after a world reload: the Mannequins are loaded back
         // from disk, but STATES (which is not persisted) is empty, so without this scan the NPCs
@@ -1120,18 +1130,28 @@ public final class NpcManager {
 
                     // Debug aid: if enabled, announce each autonomous AI tick in chat so the player can
                     // see the cycle actually running (and confirm autonomy is wired up).
-                    if (sleepConfig.isDebugTicks()) {
-                        final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : npc.getUUID().toString();
-                        finalServer.getPlayerList().broadcastSystemMessage(
-                            net.minecraft.network.chat.Component.literal("[AI cycle] " + npcName + " starting an AI tick"), false);
-                    }
-
                     if (sleepConfig.isConfigured()) {
                         final NpcAgent probe = new NpcAgent(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
-                        final int usage = probe.estimateContextUsage();
-                        if (usage >= sleepConfig.getSleepThreshold()) {
+                        final int[] usage = probe.computeContextUsage(); // [usedTokens, windowTokens, percentage]
+                        final int usedTokens = usage[0];
+                        final int windowTokens = usage[1];
+                        final int percentage = usage[2];
+
+                        // Debug aid: announce each tick with the NPC's context-token usage (used/total
+                        // and percentage), so the player can see how much of the (possibly parallel-split)
+                        // window each NPC is using and how to size their parallel_llm.
+                        if (sleepConfig.isDebugTicks()) {
+                            final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : npc.getUUID().toString();
+                            finalServer.getPlayerList().broadcastSystemMessage(
+                                net.minecraft.network.chat.Component.literal("[AI cycle] " + npcName
+                                    + " — context: " + usedTokens + "/" + windowTokens + " tokens (" + percentage + "%)"), false);
+                        }
+
+                        // Sleep gate: if context usage is at/above the threshold, the NPC sleeps. If
+                        // there's no bed nearby, it sleeps where it stands (compaction still runs).
+                        if (percentage >= sleepConfig.getSleepThreshold()) {
                             LOGGER.info("NPC {} is sleeping: context usage {}% >= threshold {}%",
-                                npc.getUUID(), usage, sleepConfig.getSleepThreshold());
+                                npc.getUUID(), percentage, sleepConfig.getSleepThreshold());
                             final NpcCompaction compaction = new NpcCompaction(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
                             compaction.sleep();
                             return; // The next tick will run a normal turn with the compacted context.

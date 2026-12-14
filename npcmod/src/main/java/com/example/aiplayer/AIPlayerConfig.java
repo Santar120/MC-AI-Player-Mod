@@ -1,0 +1,111 @@
+package com.example.aiplayer;
+
+import net.minecraftforge.common.ForgeConfigSpec;
+import net.minecraftforge.fml.ModContainer;
+import net.minecraftforge.fml.config.ModConfig;
+
+/**
+ * The mod's Forge config, registered with the mod container so it shows up in the in-game mod
+ * settings screen (title screen → Mods → AI Player → Config) and is editable through the GUI.
+ *
+ * <p>This mirrors the settings in {@link NpcConfig} (the JSON config the mod actually uses at
+ * runtime). The GUI config is the user-facing surface; on load/reload we sync these values into
+ * the runtime {@code NpcConfig} so the two stay consistent. The config is stored as a TOML file in
+ * the standard Forge config folder ({@code <minecraft>/config/aiplayer.toml}).</p>
+ */
+public final class AIPlayerConfig {
+    private AIPlayerConfig() {}
+
+    // ---- The spec (defines the editable fields + their defaults) ----
+
+    public static final ForgeConfigSpec SPEC;
+
+    public static final ForgeConfigSpec.ConfigValue<String> BASE_URL;
+    public static final ForgeConfigSpec.ConfigValue<String> API_KEY;
+    public static final ForgeConfigSpec.ConfigValue<String> MODEL;
+    public static final ForgeConfigSpec.ConfigValue<Integer> SLEEP_THRESHOLD;
+    public static final ForgeConfigSpec.ConfigValue<Integer> MAX_TOKENS;
+    public static final ForgeConfigSpec.ConfigValue<Integer> PARALLEL_LLM;
+    public static final ForgeConfigSpec.ConfigValue<Boolean> DEBUG_TICKS;
+
+    static {
+        final ForgeConfigSpec.Builder builder = new ForgeConfigSpec.Builder();
+        builder.comment("AI Player LLM configuration").push("llm");
+
+        BASE_URL = builder
+            .comment("The OpenAI-compatible LLM server base URL (e.g. https://your-server/v1/).")
+            .define("baseUrl", "");
+        API_KEY = builder
+            .comment("The API key for the LLM server.")
+            .define("apiKey", "");
+        MODEL = builder
+            .comment("The model to use (e.g. Qwen4-35B-A3B-4-SF). Use /ai-player config models to list available models.")
+            .define("model", "");
+
+        builder.pop();
+        builder.comment("Autonomy / behavior settings").push("behavior");
+
+        SLEEP_THRESHOLD = builder
+            .comment("Context-usage percentage (1-100) at which an AI Player 'sleeps' (compacts its session). Default 80.")
+            .defineInRange("sleepThreshold", 80, 1, 100);
+        MAX_TOKENS = builder
+            .comment("Maximum completion tokens per model step. Default 1024.")
+            .defineInRange("maxTokens", 1024, 1, 32768);
+        PARALLEL_LLM = builder
+            .comment("How many AI Players can run LLM turns simultaneously (1-16). When >1, the context window is divided among them. Default 1.")
+            .defineInRange("parallelLlm", 1, 1, 16);
+        DEBUG_TICKS = builder
+            .comment("When true, each autonomous AI tick is announced in chat (debug aid). Default false.")
+            .define("debugTicks", false);
+
+        builder.pop();
+        SPEC = builder.build();
+    }
+
+    /**
+     * Registers this config with the mod container so it appears in the in-game mod settings GUI.
+     * Called once during mod construction.
+     */
+    public static void register(final ModContainer container) {
+        container.addConfig(new ModConfig(ModConfig.Type.COMMON, SPEC, container, MODID));
+    }
+
+    private static final String MODID = "aiplayer";
+
+    /**
+     * Syncs the GUI config values into the runtime {@link NpcConfig} JSON (so the mod actually uses
+     * what the user set in the GUI). Called on config load/reload.
+     */
+    public static void syncToRuntime(final net.minecraft.server.MinecraftServer server) {
+        if (server == null) {
+            return;
+        }
+        try {
+            final NpcConfig config = NpcConfig.load(server);
+            if (BASE_URL.get() != null) {
+                config.setBaseUrl(BASE_URL.get());
+            }
+            if (API_KEY.get() != null) {
+                config.setApiKey(API_KEY.get());
+            }
+            if (MODEL.get() != null) {
+                config.setModel(MODEL.get());
+            }
+            if (SLEEP_THRESHOLD.get() != null) {
+                config.setSleepThreshold(SLEEP_THRESHOLD.get());
+            }
+            if (MAX_TOKENS.get() != null) {
+                config.setMaxTokens(MAX_TOKENS.get());
+            }
+            if (PARALLEL_LLM.get() != null) {
+                config.setParallelLlm(PARALLEL_LLM.get());
+            }
+            if (DEBUG_TICKS.get() != null) {
+                config.setDebugTicks(DEBUG_TICKS.get());
+            }
+            config.save(server);
+        } catch (final RuntimeException ignored) {
+            // Sync is best-effort; the runtime config remains whatever it was.
+        }
+    }
+}
