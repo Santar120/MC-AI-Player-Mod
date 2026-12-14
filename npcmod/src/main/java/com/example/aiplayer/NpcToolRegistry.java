@@ -3441,33 +3441,40 @@ public final class NpcToolRegistry {
                 displayName = resource;
             }
 
-            // Scan a radius around the NPC for matching blocks and break them, collecting the drops.
-            int broken = 0;
+            // Find the NEAREST matching block and break just that ONE — like a real player mining one
+            // block at a time (no cheating by breaking 64 blocks at once). Scan for the closest match,
+            // then break only it.
             final int radius = SCAN_RADIUS;
-            outer:
+            net.minecraft.core.BlockPos nearest = null;
+            double nearestDistSq = Double.MAX_VALUE;
             for (int dx = -radius; dx <= radius; dx++) {
                 for (int dy = -radius; dy <= radius; dy++) {
                     for (int dz = -radius; dz <= radius; dz++) {
-                        if (broken >= MAX_BLOCKS) {
-                            break outer;
-                        }
                         final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
                         final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
                         if (state.isAir() || !matcher.test(state.getBlock())) {
                             continue;
                         }
-                        // Break the block and collect its drops into the NPC's inventory.
-                        if (level.destroyBlock(pos, true, npc, 0)) {
-                            broken++;
-                            NpcData.addExhaustion(npc, 0.005F);
+                        final double distSq = pos.distSqr(origin);
+                        if (distSq < nearestDistSq) {
+                            nearestDistSq = distSq;
+                            nearest = pos;
                         }
                     }
                 }
             }
 
-            if (broken == 0) {
+            if (nearest == null) {
                 return "I couldn't find any " + displayName + " within " + SCAN_RADIUS + " blocks of me. Try moving closer to one.";
             }
+
+            // Break the single nearest block and collect its drops into the NPC's inventory.
+            final String brokenName = level.getBlockState(nearest).getBlock().getName().getString();
+            if (!level.destroyBlock(nearest, true, npc, 0)) {
+                return "Failed to mine the " + brokenName + ".";
+            }
+            NpcData.addExhaustion(npc, 0.005F);
+            int broken = 1;
 
             // Gather the dropped items into the NPC's inventory.
             final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(radius + 2.0, radius + 2.0, radius + 2.0);
