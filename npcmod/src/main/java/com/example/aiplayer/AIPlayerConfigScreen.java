@@ -124,6 +124,9 @@ public final class AIPlayerConfigScreen extends Screen {
             Component.literal(label).withStyle(Style.EMPTY.withColor(LABEL_COLOR)), this.font));
 
         final EditBox box = new EditBox(this.font, fieldX, y, FIELD_WIDTH, FIELD_HEIGHT, Component.literal(label));
+        // The default max length is 32 chars, which truncates long values like server URLs. Allow
+        // plenty of room so nothing gets cut off.
+        box.setMaxLength(512);
         box.setValue(value == null ? "" : value);
         this.addRenderableWidget(box);
         capture.accept(box);
