@@ -336,7 +336,11 @@ public final class NpcAgent {
         sb.append("- To build, you must first GATHER materials (mine wood, collect blocks). Do not expect items to appear out of nowhere.\n");
         sb.append("- When hungry, EAT food you already have (use the eat tool) instead of asking others for it.\n");
         sb.append("- Prefer concrete actions (mine, gather, build, eat, talk) over idle 'hello' messages.\n");
-        sb.append("- When a player talks to you, respond meaningfully to what they actually said.\n\n");
+        sb.append("- When a player talks to you, respond meaningfully to what they actually said.\n");
+        sb.append("- If you get STUCK on an objective (e.g. you can't build a bed because you lack materials, or a step is blocked), ");
+        sb.append("DON'T just stall or repeat the same failed action. Break the goal into SUB-GOALS and make progress on something ");
+        sb.append("you CAN do meanwhile: gather the missing materials, explore, build something smaller, or set a new plan. A blocked ");
+        sb.append("step is a reason to adapt, not to freeze. Use cancel_plan + set_plan to restructure when your current plan is stuck.\n\n");
 
         // Active plan (if any), so the NPC keeps working through it across turns.
         final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
