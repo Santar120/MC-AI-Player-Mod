@@ -1,1 +1,27 @@
+# OS
 .DS_Store
+
+# Build artifacts
+npcmod/build/
+npcmod/run/
+npcmod/.gradle/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Local reference material (decompiled sources, MDK, archives) — not part of the mod
+mcsrc/
+forgsrc/
+forge-src/
+mdk/
+*.zip
+
+# IDE run configs / Eclipse output
+*.launch
+npcmod/bin/
+
+# Reference mod jars (not part of this project)
+*.jar
+!gradle/wrapper/gradle-wrapper.jar

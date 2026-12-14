@@ -110,5 +110,3 @@ serverLevel.getChunkSource().addTicketWithRadius(TicketType.FORCED, chunkPos, CH
 | Installed mod | `~/Library/Application Support/minecraft/mods/` |
 | Game logs | `~/Library/Application Support/minecraft/logs/` |
 | Screenshots | `~/Library/Application Support/minecraft/screenshots/` |
-| Decompiled MC sources | `mcsrc/` |
-| Decompiled Forge sources | `forgsrc/` |
