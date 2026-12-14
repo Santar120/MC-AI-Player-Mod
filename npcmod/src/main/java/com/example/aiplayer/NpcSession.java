@@ -5,8 +5,10 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import java.io.IOException;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,6 +30,9 @@ import org.slf4j.LoggerFactory;
 public final class NpcSession {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcSession.class);
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    /** Compact writer for the JSONL store: one message per physical line (pretty-printing would
+     *  span multiple lines and break the format, making every line fail to parse on load). */
+    private static final Gson JSONL_GSON = new Gson();
     private static final LevelResource NPC_DIR = new LevelResource("AI-player");
     private static final String SESSION_FILE = "session.jsonl";
 
@@ -97,22 +102,26 @@ public final class NpcSession {
         return server.getWorldPath(NPC_DIR).resolve(npcUuid.toString()).resolve(SESSION_FILE);
     }
 
-    /** Loads all session messages for an NPC from disk. */
+    /**
+     * Loads all session messages for an NPC from disk. The store is JSONL (one JSON object per
+     * line); this streams consecutive JSON values, so it also tolerates the legacy pretty-printed
+     * format (objects spanning multiple lines) instead of losing the whole session, and keeps
+     * whatever messages parsed before a malformed chunk rather than discarding everything.
+     */
     public static List<NpcSession> load(final MinecraftServer server, final UUID npcUuid) {
         final List<NpcSession> messages = new ArrayList<>();
         try {
             final Path path = getSessionPath(server, npcUuid);
             if (Files.exists(path)) {
-                for (final String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
-                    final String trimmed = line.trim();
-                    if (trimmed.isEmpty()) {
-                        continue;
+                final String content = Files.readString(path, StandardCharsets.UTF_8);
+                try (final JsonReader reader = new JsonReader(new StringReader(content))) {
+                    while (reader.peek() != JsonToken.END_DOCUMENT) {
+                        messages.add(NpcSession.fromJson(GSON.fromJson(reader, JsonObject.class)));
                     }
-                    messages.add(NpcSession.fromJson(JsonParser.parseString(trimmed).getAsJsonObject()));
                 }
             }
         } catch (final IOException | RuntimeException e) {
-            LOGGER.error("Failed to load session for NPC {}", npcUuid, e);
+            LOGGER.error("Failed to load session for NPC {} ({} messages recovered)", npcUuid, messages.size(), e);
         }
         return messages;
     }
@@ -122,7 +131,7 @@ public final class NpcSession {
         try {
             final Path path = getSessionPath(server, npcUuid);
             Files.createDirectories(path.getParent());
-            Files.writeString(path, GSON.toJson(message.toJson()) + "\n", StandardCharsets.UTF_8,
+            Files.writeString(path, JSONL_GSON.toJson(message.toJson()) + "\n", StandardCharsets.UTF_8,
                 java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
         } catch (final IOException e) {
             LOGGER.error("Failed to append session message for NPC {}", npcUuid, e);
@@ -136,7 +145,7 @@ public final class NpcSession {
             Files.createDirectories(path.getParent());
             final StringBuilder sb = new StringBuilder();
             for (final NpcSession message : messages) {
-                sb.append(GSON.toJson(message.toJson())).append("\n");
+                sb.append(JSONL_GSON.toJson(message.toJson())).append("\n");
             }
             Files.writeString(path, sb.toString(), StandardCharsets.UTF_8);
         } catch (final IOException e) {
