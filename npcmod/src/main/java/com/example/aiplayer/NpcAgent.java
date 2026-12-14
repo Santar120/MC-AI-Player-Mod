@@ -22,6 +22,46 @@ import org.slf4j.LoggerFactory;
 public final class NpcAgent {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcAgent.class);
 
+    /**
+     * The context window detected from the LLM server (tokens), 0 = not yet detected. Learned once
+     * per server session via {@link #detectContextWindowAsync}, mirroring the Daily app's
+     * fetchServerInfo (the slot's active n_ctx, not the model max).
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger DETECTED_CONTEXT_WINDOW =
+        new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicBoolean CONTEXT_DETECT_ATTEMPTED =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /**
+     * Kicks off a one-shot background detection of the LLM server's real context window, so the
+     * debug-tick display and the sleep gate measure against the actual limit instead of the 8192
+     * fallback. No-op if detection already ran, the config has a manual override, or no LLM is
+     * configured. Detection runs on the background executor (never blocks the server tick).
+     */
+    public static void detectContextWindowAsync(final MinecraftServer server) {
+        if (CONTEXT_DETECT_ATTEMPTED.getAndSet(true)) {
+            return; // Already attempted this session.
+        }
+        final NpcConfig config = NpcConfig.load(server);
+        if (!config.isConfigured() || config.getContextWindow() > 0) {
+            return; // Nothing to detect against, or a manual override is set.
+        }
+        net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+            try {
+                final int detected = new LlmClient().fetchContextWindow(
+                    config.getBaseUrl(), config.getApiKey(), config.getModel());
+                if (detected > 0) {
+                    DETECTED_CONTEXT_WINDOW.set(detected);
+                    LOGGER.info("AI Player detected LLM context window: {} tokens", detected);
+                } else {
+                    LOGGER.info("AI Player could not detect the LLM context window; using the 8192 fallback");
+                }
+            } catch (final Exception e) {
+                LOGGER.warn("AI Player context-window detection failed: {}", e.getMessage());
+            }
+        });
+    }
+
     /** chars / 4 ~= tokens (Daily's estimateTokens). */
     private static int estimateTokens(final String text) {
         return Math.max(1, text.length() / 4);
@@ -444,8 +484,11 @@ public final class NpcAgent {
 
     /**
      * Computes the NPC's context usage in detail: [usedTokens, windowTokens, percentage]. The window
-     * is the base 8192-token fallback divided by the parallel_llm setting (so with 4 parallel, each
-     * NPC effectively gets 1/4 of the window). Used for the debug-tick display and the sleep gate.
+     * is, in priority order: the manual contextWindow config override, the window detected from the
+     * LLM server (the slot's real active n_ctx), or the 8192-token fallback (Daily's
+     * fallbackContextWindow). When parallel_llm is set higher than 1, the effective window is divided
+     * among the running NPCs (e.g. 4 parallel = each gets 1/4 of the window), so the sleep gate
+     * triggers sooner. Used for the debug-tick display and the sleep gate.
      */
     public int[] computeContextUsage() {
         final List<NpcSession> session = NpcSession.load(server, npc.getUUID());
@@ -455,16 +498,21 @@ public final class NpcAgent {
                 chars += msg.content.length();
             }
         }
-        // Assume a 8192-token context window as a fallback (Daily's fallbackContextWindow). When
-        // parallel_llm is set higher than 1, the effective window is divided among the running NPCs
-        // (e.g. 4 parallel = each gets 1/4 of the window), so the sleep gate triggers sooner.
-        int windowTokens = 8192;
+        int windowTokens = 0;
         try {
             final NpcConfig config = NpcConfig.load(server);
+            if (config.getContextWindow() > 0) {
+                windowTokens = config.getContextWindow();
+            } else if (DETECTED_CONTEXT_WINDOW.get() > 0) {
+                windowTokens = DETECTED_CONTEXT_WINDOW.get();
+            }
             final int parallel = Math.max(1, config.getParallelLlm());
             windowTokens = Math.max(1, windowTokens / parallel);
         } catch (final RuntimeException ignored) {
             // Fall back to the full window if the config can't be read.
+        }
+        if (windowTokens == 0) {
+            windowTokens = 8192; // Daily's fallbackContextWindow, until detection lands.
         }
         final int usedTokens = estimateTokens(String.valueOf(chars));
         final int percentage = Math.min(100, (usedTokens * 100) / windowTokens);

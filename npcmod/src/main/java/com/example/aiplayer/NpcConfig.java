@@ -43,6 +43,12 @@ public final class NpcConfig {
      * turns run one at a time using the full window.
      */
     private int parallelLlm = 1;
+    /**
+     * The context window (tokens) that context usage is measured against. 0 (default) = auto-detect
+     * from the LLM server at startup (the real active window, e.g. the slot's n_ctx), falling back
+     * to 8192 if detection fails. Set a positive value to override detection manually.
+     */
+    private int contextWindow = 0;
 
     public String getBaseUrl() {
         return baseUrl;
@@ -103,6 +109,16 @@ public final class NpcConfig {
         this.parallelLlm = Math.max(1, Math.min(16, parallelLlm));
     }
 
+    /** Returns the context window (tokens) to measure usage against; 0 = auto-detect from the server. */
+    public int getContextWindow() {
+        return contextWindow;
+    }
+
+    /** Sets the context window (tokens) to measure usage against; 0 = auto-detect from the server. */
+    public void setContextWindow(final int contextWindow) {
+        this.contextWindow = Math.max(0, contextWindow);
+    }
+
     /** Returns whether an LLM connection is configured (base URL + model set). */
     public boolean isConfigured() {
         return baseUrl != null && !baseUrl.isEmpty() && model != null && !model.isEmpty();
@@ -145,6 +161,9 @@ public final class NpcConfig {
                 if (json.has("parallelLlm")) {
                     config.parallelLlm = json.get("parallelLlm").getAsInt();
                 }
+                if (json.has("contextWindow")) {
+                    config.contextWindow = json.get("contextWindow").getAsInt();
+                }
             }
         } catch (final IOException | RuntimeException e) {
             LOGGER.error("Failed to load AI Player config", e);
@@ -166,6 +185,7 @@ public final class NpcConfig {
             json.addProperty("maxTokens", maxTokens);
             json.addProperty("debugTicks", debugTicks);
             json.addProperty("parallelLlm", parallelLlm);
+            json.addProperty("contextWindow", contextWindow);
 
             Files.writeString(path, GSON.toJson(json), StandardCharsets.UTF_8);
         } catch (final IOException e) {

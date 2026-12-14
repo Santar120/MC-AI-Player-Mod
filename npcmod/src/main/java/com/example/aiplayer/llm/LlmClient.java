@@ -126,6 +126,120 @@ public final class LlmClient {
     }
 
     /**
+     * Queries the server for the model's REAL context window (in tokens), mirroring the Daily app's
+     * fetchServerInfo: first the native llama.cpp endpoints at the server root (/slots n_ctx — what
+     * the running slot actually allocated, then /props default_generation_settings.n_ctx), then the
+     * OpenAI-compatible /models context_length. The compaction gate must key off the ACTIVE window,
+     * never the model max (a GPU-bound router can allocate far less than the model supports).
+     *
+     * @return the detected context window in tokens, or 0 if it couldn't be detected.
+     */
+    public int fetchContextWindow(final String baseUrl, final String apiKey, final String model) {
+        final String root = trimTrailingSlash(baseUrl);
+        // llama.cpp's native endpoints (slots, props) live at the server ROOT, not under the
+        // OpenAI-compatible /v1 prefix (the router 404s /v1/slots).
+        String nativeRoot = root;
+        if (nativeRoot.endsWith("/v1")) {
+            nativeRoot = nativeRoot.substring(0, nativeRoot.length() - 3);
+        }
+
+        // 1) GET /slots?model=... — the n_ctx the running slot actually allocated.
+        try {
+            final String encoded = model == null ? "" : java.net.URLEncoder.encode(model, java.nio.charset.StandardCharsets.UTF_8);
+            final String body = get(nativeRoot + "/slots?model=" + encoded, apiKey);
+            if (body != null) {
+                final JsonElement parsed = JsonParser.parseString(body);
+                if (parsed.isJsonArray()) {
+                    for (final JsonElement element : parsed.getAsJsonArray()) {
+                        if (element.isJsonObject() && element.getAsJsonObject().has("n_ctx")
+                            && !element.getAsJsonObject().get("n_ctx").isJsonNull()) {
+                            final int nCtx = element.getAsJsonObject().get("n_ctx").getAsInt();
+                            if (nCtx > 0) {
+                                return nCtx;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (final Exception ignored) {
+            // Not a llama.cpp server (or slots unavailable); fall through.
+        }
+
+        // 2) GET /props — the server-wide default generation settings' n_ctx.
+        try {
+            final String body = get(nativeRoot + "/props", apiKey);
+            if (body != null) {
+                final JsonObject props = JsonParser.parseString(body).getAsJsonObject();
+                if (props.has("default_generation_settings")) {
+                    final JsonObject gen = props.getAsJsonObject("default_generation_settings");
+                    if (gen.has("n_ctx") && !gen.get("n_ctx").isJsonNull()) {
+                        final int nCtx = gen.get("n_ctx").getAsInt();
+                        if (nCtx > 0) {
+                            return nCtx;
+                        }
+                    }
+                }
+            }
+        } catch (final Exception ignored) {
+            // Fall through.
+        }
+
+        // 3) GET /models — the context_length the server reports for the loaded/configured model.
+        try {
+            final String body = get(root + "/models", apiKey);
+            if (body != null) {
+                final JsonObject json = JsonParser.parseString(body).getAsJsonObject();
+                if (json.has("data") && json.get("data").isJsonArray()) {
+                    for (final JsonElement element : json.getAsJsonArray("data")) {
+                        if (!element.isJsonObject()) {
+                            continue;
+                        }
+                        final JsonObject entry = element.getAsJsonObject();
+                        final boolean matches = model == null || model.isEmpty()
+                            || (entry.has("id") && model.equals(entry.get("id").getAsString()));
+                        if (matches && entry.has("context_length") && !entry.get("context_length").isJsonNull()) {
+                            final int contextLength = entry.get("context_length").getAsInt();
+                            if (contextLength > 0) {
+                                return contextLength;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (final Exception ignored) {
+            // Fall through.
+        }
+
+        return 0;
+    }
+
+    /** Performs a GET request and returns the response body, or null on any failure. */
+    private String get(final String url, final String apiKey) {
+        try {
+            final HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .GET();
+            if (apiKey != null && !apiKey.isEmpty()) {
+                builder.header("Authorization", "Bearer " + apiKey);
+            }
+            final HttpResponse<String> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                return null;
+            }
+            return response.body();
+        } catch (final Exception e) {
+            return null;
+        }
+    }
+
+    /** Strips a single trailing slash from a base URL. */
+    private static String trimTrailingSlash(final String url) {
+        final String trimmed = url.trim();
+        return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
+    }
+
+    /**
      * Lists the models available on the server (GET /models).
      */
     public List<String> listModels(final String baseUrl, final String apiKey) throws Exception {

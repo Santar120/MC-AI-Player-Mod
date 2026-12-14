@@ -26,6 +26,7 @@ public final class AIPlayerConfig {
     public static final ForgeConfigSpec.ConfigValue<Integer> SLEEP_THRESHOLD;
     public static final ForgeConfigSpec.ConfigValue<Integer> MAX_TOKENS;
     public static final ForgeConfigSpec.ConfigValue<Integer> PARALLEL_LLM;
+    public static final ForgeConfigSpec.ConfigValue<Integer> CONTEXT_WINDOW;
     public static final ForgeConfigSpec.ConfigValue<Boolean> DEBUG_TICKS;
 
     static {
@@ -54,6 +55,9 @@ public final class AIPlayerConfig {
         PARALLEL_LLM = builder
             .comment("How many AI Players can run LLM turns simultaneously (1-16). When >1, the context window is divided among them. Default 1.")
             .defineInRange("parallelLlm", 1, 1, 16);
+        CONTEXT_WINDOW = builder
+            .comment("The context window (tokens) that context usage is measured against. 0 = auto-detect from the LLM server (recommended; uses the slot's real active window). Set a positive value to override detection. Default 0.")
+            .defineInRange("contextWindow", 0, 0, 100000000);
         DEBUG_TICKS = builder
             .comment("When true, each autonomous AI tick is announced in chat (debug aid). Default false.")
             .define("debugTicks", false);
@@ -106,6 +110,11 @@ public final class AIPlayerConfig {
             }
             if (PARALLEL_LLM.get() != null) {
                 config.setParallelLlm(PARALLEL_LLM.get());
+            }
+            // Only apply a positive GUI value: 0 means "auto-detect", and the GUI default of 0
+            // must not wipe a manual runtime override.
+            if (CONTEXT_WINDOW.get() != null && CONTEXT_WINDOW.get() > 0) {
+                config.setContextWindow(CONTEXT_WINDOW.get());
             }
             if (DEBUG_TICKS.get() != null) {
                 config.setDebugTicks(DEBUG_TICKS.get());
