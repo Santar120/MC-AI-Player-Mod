@@ -1,13 +1,13 @@
 package com.example.aiplayer;
 
-import java.util.ArrayList;
-import java.util.List;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.StringWidget;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.Style;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
 
@@ -21,26 +21,24 @@ import net.minecraftforge.api.distmarker.OnlyIn;
  * ({@code aiplayer-settings.toml}) and immediately syncs them into the runtime
  * {@link NpcConfig} JSON (when a world is loaded), so changes take effect without a restart.</p>
  *
- * <p>Layout: each field's label is drawn directly ABOVE its input box (so nothing is cut off or
- * overlapping), grouped under green section headers. The context-window field shows a live
- * annotation of the value auto-detected from the LLM server, so a "0" clearly reads as "auto".</p>
+ * <p>Layout: a two-column table — each field's label is a {@link StringWidget} in the LEFT column,
+ * its input box in the RIGHT column, one row per field. This is compact (fits on screen without
+ * scrolling) and keeps labels clearly next to what they describe. Labels are real widgets so they
+ * render reliably.</p>
  */
 @OnlyIn(Dist.CLIENT)
 public final class AIPlayerConfigScreen extends Screen {
-    private static final int FIELD_WIDTH = 260;
-    private static final int FIELD_HEIGHT = 20;
-    private static final int LABEL_GAP = 11; // vertical space between a label and its field
-    private static final int ROW_GAP = 24; // vertical space between one field and the next label
-    private static final int SECTION_GAP = 8; // extra space before a section header
+    private static final int ROW_HEIGHT = 20; // vertical space per field row
+    private static final int LABEL_WIDTH = 150; // left column width
+    private static final int FIELD_WIDTH = 170; // right column width
+    private static final int FIELD_HEIGHT = 16;
+    private static final int COL_GAP = 8; // gap between label column and field column
+
+    private static final int LABEL_COLOR = 0xC0C0C0; // light grey
+    private static final int SECTION_COLOR = 0x55FF55; // green
+    private static final int ANNOTATION_COLOR = 0x55FFFF; // cyan
 
     private final Screen parent;
-
-    // Collected during init(), drawn in extractRenderState().
-    private final List<String> labels = new ArrayList<>();
-    private final List<Integer> labelYs = new ArrayList<>();
-    private final List<String> sections = new ArrayList<>();
-    private final List<Integer> sectionYs = new ArrayList<>();
-    private final List<Integer> sectionXs = new ArrayList<>();
 
     private EditBox baseUrlBox;
     private EditBox apiKeyBox;
@@ -59,87 +57,84 @@ public final class AIPlayerConfigScreen extends Screen {
 
     @Override
     protected void init() {
-        final int fieldX = this.width / 2 - FIELD_WIDTH / 2;
-        int y = 34;
+        // Center the two-column table horizontally.
+        final int tableWidth = LABEL_WIDTH + COL_GAP + FIELD_WIDTH;
+        final int tableX = this.width / 2 - tableWidth / 2;
+        final int labelX = tableX;
+        final int fieldX = tableX + LABEL_WIDTH + COL_GAP;
 
-        y = this.section("Connection", fieldX, y);
-        this.baseUrlBox = this.field("Server URL", fieldX, y, AIPlayerConfig.BASE_URL.get());
-        y += ROW_GAP;
-        this.apiKeyBox = this.field("API Key", fieldX, y, AIPlayerConfig.API_KEY.get());
-        y += ROW_GAP;
-        this.modelBox = this.field("Model", fieldX, y, AIPlayerConfig.MODEL.get());
-        y += ROW_GAP + SECTION_GAP;
+        int y = 24;
 
-        y = this.section("Behavior", fieldX, y);
-        this.sleepThresholdBox = this.field("Sleep threshold (%) — when to compact", fieldX, y, String.valueOf(AIPlayerConfig.SLEEP_THRESHOLD.get()));
-        y += ROW_GAP;
-        this.maxTokensBox = this.field("Max tokens per step", fieldX, y, String.valueOf(AIPlayerConfig.MAX_TOKENS.get()));
-        y += ROW_GAP;
-        this.parallelLlmBox = this.field("Parallel LLM (1-16)", fieldX, y, String.valueOf(AIPlayerConfig.PARALLEL_LLM.get()));
-        y += ROW_GAP;
-        this.contextWindowBox = this.field("Context window (0 = auto-detect)", fieldX, y, String.valueOf(AIPlayerConfig.CONTEXT_WINDOW.get()));
-        y += ROW_GAP + SECTION_GAP;
+        y = this.section("Connection", tableX, y);
+        y = this.row("Server URL", labelX, y, AIPlayerConfig.BASE_URL.get(), box -> this.baseUrlBox = box, fieldX);
+        y = this.row("API Key", labelX, y, AIPlayerConfig.API_KEY.get(), box -> this.apiKeyBox = box, fieldX);
+        y = this.row("Model", labelX, y, AIPlayerConfig.MODEL.get(), box -> this.modelBox = box, fieldX);
 
-        y = this.section("Debug", fieldX, y);
-        this.speechBubblesBox = Checkbox.builder(Component.literal("Show speech in bubbles above heads (not chat)"), this.font)
-            .pos(fieldX, y)
+        y = this.section("Behavior", tableX, y);
+        y = this.row("Sleep threshold (%)", labelX, y, String.valueOf(AIPlayerConfig.SLEEP_THRESHOLD.get()), box -> this.sleepThresholdBox = box, fieldX);
+        y = this.row("Max tokens / step", labelX, y, String.valueOf(AIPlayerConfig.MAX_TOKENS.get()), box -> this.maxTokensBox = box, fieldX);
+        y = this.row("Parallel LLM (1-16)", labelX, y, String.valueOf(AIPlayerConfig.PARALLEL_LLM.get()), box -> this.parallelLlmBox = box, fieldX);
+        y = this.row("Context window (0=auto)", labelX, y, String.valueOf(AIPlayerConfig.CONTEXT_WINDOW.get()), box -> this.contextWindowBox = box, fieldX);
+
+        y = this.section("Debug", tableX, y);
+        this.speechBubblesBox = Checkbox.builder(Component.literal("Speech bubbles (not chat)"), this.font)
+            .pos(labelX, y)
             .selected(AIPlayerConfig.SPEECH_BUBBLES.get())
             .build();
         this.addRenderableWidget(this.speechBubblesBox);
-        y += 22;
+        y += ROW_HEIGHT;
 
-        this.debugTicksBox = Checkbox.builder(Component.literal("Announce AI cycles in chat (debug)"), this.font)
-            .pos(fieldX, y)
+        this.debugTicksBox = Checkbox.builder(Component.literal("Debug ticks in chat"), this.font)
+            .pos(labelX, y)
             .selected(AIPlayerConfig.DEBUG_TICKS.get())
             .build();
         this.addRenderableWidget(this.debugTicksBox);
-        y += 26;
+        y += ROW_HEIGHT + 2;
 
         this.addRenderableWidget(Button.builder(Component.literal("Done"), button -> this.saveAndClose())
-            .bounds(this.width / 2 - 100, y, 200, 20)
+            .bounds(this.width / 2 - 90, y, 180, 18)
             .build());
+
+        // Live annotation under the context-window field: show the detected value so "0" reads as
+        // "auto" rather than "unset".
+        final int detected = NpcAgent.getDetectedContextWindow();
+        if (detected > 0 && this.contextWindowBox != null) {
+            this.addRenderableWidget(new StringWidget(
+                fieldX, this.contextWindowBox.getY() + FIELD_HEIGHT + 1, FIELD_WIDTH + 40, 9,
+                Component.literal("detected: " + detected + " tokens")
+                    .withStyle(Style.EMPTY.withColor(ANNOTATION_COLOR)),
+                this.font));
+        }
     }
 
-    /** Records a section header and returns the y for the first field beneath it. */
-    private int section(final String title, final int fieldX, final int y) {
-        this.sections.add(title);
-        this.sectionYs.add(y);
-        this.sectionXs.add(fieldX);
-        return y + 13; // header text height + a small gap
+    /** Adds a green section header and returns the y for the next row. */
+    private int section(final String title, final int tableX, final int y) {
+        this.addRenderableWidget(new StringWidget(tableX, y, LABEL_WIDTH + FIELD_WIDTH, 9,
+            Component.literal(title).withStyle(Style.EMPTY.withColor(SECTION_COLOR).withBold(true)), this.font));
+        return y + 11;
     }
 
-    /** Records a label above a text box and registers the box. Returns the box. */
-    private EditBox field(final String label, final int fieldX, final int y, final String value) {
-        this.labels.add(label);
-        this.labelYs.add(y);
-        final EditBox box = new EditBox(this.font, fieldX, y + LABEL_GAP, FIELD_WIDTH, FIELD_HEIGHT, Component.literal(label));
+    /**
+     * Adds one field row: a label in the left column and a text box in the right column. Returns
+     * the y for the next row.
+     */
+    private int row(final String label, final int labelX, final int y, final String value,
+                    final java.util.function.Consumer<EditBox> capture, final int fieldX) {
+        this.addRenderableWidget(new StringWidget(labelX, y + 3, LABEL_WIDTH, 9,
+            Component.literal(label).withStyle(Style.EMPTY.withColor(LABEL_COLOR)), this.font));
+
+        final EditBox box = new EditBox(this.font, fieldX, y, FIELD_WIDTH, FIELD_HEIGHT, Component.literal(label));
         box.setValue(value == null ? "" : value);
         this.addRenderableWidget(box);
-        return box;
+        capture.accept(box);
+
+        return y + ROW_HEIGHT;
     }
 
     @Override
     public void extractRenderState(final GuiGraphicsExtractor graphics) {
         super.extractRenderState(graphics);
         graphics.centeredText(this.font, this.title, this.width / 2, 12, 0xFFFFFF);
-
-        // Section headers (green).
-        for (int i = 0; i < this.sections.size(); i++) {
-            graphics.text(this.font, this.sections.get(i), this.sectionXs.get(i), this.sectionYs.get(i), 0x55FF55);
-        }
-        // Field labels (grey), drawn above each box.
-        for (int i = 0; i < this.labels.size(); i++) {
-            graphics.text(this.font, this.labels.get(i), this.width / 2 - FIELD_WIDTH / 2, this.labelYs.get(i), 0xA0A0A0);
-        }
-
-        // Live annotation for the context-window field: show the detected value so "0" reads as
-        // "auto" rather than "unset".
-        final int detected = NpcAgent.getDetectedContextWindow();
-        if (detected > 0 && this.contextWindowBox != null) {
-            final int annY = this.contextWindowBox.getY() + FIELD_HEIGHT + 2;
-            graphics.text(this.font, "detected from server: " + detected + " tokens",
-                this.contextWindowBox.getX(), annY, 0x55FFFF);
-        }
     }
 
     /** Writes the widget values into the Forge config, saves it, syncs the runtime, and closes. */
