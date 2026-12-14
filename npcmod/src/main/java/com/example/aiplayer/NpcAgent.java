@@ -499,12 +499,15 @@ public final class NpcAgent {
             }
         }
         int windowTokens = 0;
+        int windowSource = 0; // 0 = fallback, 1 = detected from the server, 2 = manual config override
         try {
             final NpcConfig config = NpcConfig.load(server);
             if (config.getContextWindow() > 0) {
                 windowTokens = config.getContextWindow();
+                windowSource = 2;
             } else if (DETECTED_CONTEXT_WINDOW.get() > 0) {
                 windowTokens = DETECTED_CONTEXT_WINDOW.get();
+                windowSource = 1;
             }
             final int parallel = Math.max(1, config.getParallelLlm());
             windowTokens = Math.max(1, windowTokens / parallel);
@@ -514,8 +517,11 @@ public final class NpcAgent {
         if (windowTokens == 0) {
             windowTokens = 8192; // Daily's fallbackContextWindow, until detection lands.
         }
-        final int usedTokens = estimateTokens(String.valueOf(chars));
+        // chars/4 ~= tokens (Daily's estimateTokens), applied to the character COUNT directly.
+        // (Never estimateTokens(String.valueOf(chars)) — that measures the length of the number's
+        // text, which is always a few characters, so usage would be pinned to ~1 token forever.)
+        final int usedTokens = Math.max(1, chars / 4);
         final int percentage = Math.min(100, (usedTokens * 100) / windowTokens);
-        return new int[] {usedTokens, windowTokens, percentage};
+        return new int[] {usedTokens, windowTokens, percentage, windowSource};
     }
 }

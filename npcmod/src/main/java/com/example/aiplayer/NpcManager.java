@@ -1152,10 +1152,12 @@ public final class NpcManager {
                     // see the cycle actually running (and confirm autonomy is wired up).
                     if (sleepConfig.isConfigured()) {
                         final NpcAgent probe = new NpcAgent(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
-                        final int[] usage = probe.computeContextUsage(); // [usedTokens, windowTokens, percentage]
+                        final int[] usage = probe.computeContextUsage(); // [usedTokens, windowTokens, percentage, windowSource]
                         final int usedTokens = usage[0];
                         final int windowTokens = usage[1];
                         final int percentage = usage[2];
+                        final int windowSource = usage.length > 3 ? usage[3] : 0;
+                        final String windowLabel = windowSource == 2 ? "manual" : (windowSource == 1 ? "detected" : "fallback");
 
                         // Debug aid: announce each tick with the NPC's context-token usage (used/total
                         // and percentage), so the player can see how much of the (possibly parallel-split)
@@ -1168,7 +1170,7 @@ public final class NpcManager {
                             finalServer.getPlayerList().broadcastSystemMessage(
                                 net.minecraft.network.chat.Component.literal("[AI cycle] " + npcName
                                     + " — context: " + usedTokens + "/" + windowTokens + " tokens (" + percentage
-                                    + "%), session: " + sessionMessages + " msgs"), false);
+                                    + "%, window: " + windowLabel + "), session: " + sessionMessages + " msgs"), false);
                         }
 
                         // Sleep gate: if context usage is at/above the threshold, the NPC sleeps. If
