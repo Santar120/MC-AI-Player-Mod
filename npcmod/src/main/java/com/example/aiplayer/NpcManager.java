@@ -74,6 +74,10 @@ public final class NpcManager {
         // ---- Auto bed-seeking ----
         /** The bed position this NPC is walking to in order to sleep; null when not seeking a bed. */
         public net.minecraft.core.BlockPos sleepTarget;
+
+        // ---- Gather queue (queue up blocks, then mine them one at a time with animation) ----
+        /** The queue of block positions the NPC is working through when gathering a resource. */
+        public java.util.Deque<net.minecraft.core.BlockPos> gatherQueue = new java.util.ArrayDeque<>();
     }
 
     /** Number of chunks (radius) to force-load around each NPC. */

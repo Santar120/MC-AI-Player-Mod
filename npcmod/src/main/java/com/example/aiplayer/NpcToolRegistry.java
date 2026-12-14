@@ -3441,40 +3441,55 @@ public final class NpcToolRegistry {
                 displayName = resource;
             }
 
-            // Find the NEAREST matching block and break just that ONE — like a real player mining one
-            // block at a time (no cheating by breaking 64 blocks at once). Scan for the closest match,
-            // then break only it.
+            // Queue-based gathering: it's fine to queue up to MAX_BLOCKS matching blocks, but the NPC
+            // works through them ONE AT A TIME (each gather call mines the next queued block with the
+            // proper break animation/particles/sound), rather than shattering them all instantly. The
+            // queue persists across calls, so repeated gather calls keep mining until the queue is empty.
             final int radius = SCAN_RADIUS;
-            net.minecraft.core.BlockPos nearest = null;
-            double nearestDistSq = Double.MAX_VALUE;
-            for (int dx = -radius; dx <= radius; dx++) {
-                for (int dy = -radius; dy <= radius; dy++) {
-                    for (int dz = -radius; dz <= radius; dz++) {
-                        final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
-                        final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
-                        if (state.isAir() || !matcher.test(state.getBlock())) {
-                            continue;
-                        }
-                        final double distSq = pos.distSqr(origin);
-                        if (distSq < nearestDistSq) {
-                            nearestDistSq = distSq;
-                            nearest = pos;
+            final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+
+            // If there's no queue yet (or it's empty), scan and build one (sorted nearest-first).
+            if (state != null && state.gatherQueue.isEmpty()) {
+                final java.util.List<net.minecraft.core.BlockPos> found = new java.util.ArrayList<>();
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dy = -radius; dy <= radius; dy++) {
+                        for (int dz = -radius; dz <= radius; dz++) {
+                            final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                            final net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
+                            if (!st.isAir() && matcher.test(st.getBlock())) {
+                                found.add(pos);
+                            }
                         }
                     }
                 }
+                if (found.isEmpty()) {
+                    return "I couldn't find any " + displayName + " within " + SCAN_RADIUS + " blocks of me. Try moving closer to one.";
+                }
+                // Sort nearest-first and cap the queue at MAX_BLOCKS.
+                found.sort((a, b) -> Double.compare(a.distSqr(origin), b.distSqr(origin)));
+                for (int i = 0; i < Math.min(MAX_BLOCKS, found.size()); i++) {
+                    state.gatherQueue.add(found.get(i));
+                }
             }
 
-            if (nearest == null) {
-                return "I couldn't find any " + displayName + " within " + SCAN_RADIUS + " blocks of me. Try moving closer to one.";
+            // Mine the next block in the queue (one per call), with the break animation/particles/sound.
+            if (state == null || state.gatherQueue.isEmpty()) {
+                return "I have nothing queued to gather. Call gather again with a resource to queue up blocks.";
+            }
+            net.minecraft.core.BlockPos next = state.gatherQueue.poll();
+            // Skip any queued blocks that are no longer there (e.g. already gone).
+            while (next != null && level.getBlockState(next).isAir()) {
+                next = state.gatherQueue.poll();
+            }
+            if (next == null) {
+                return "I've finished gathering the queued " + displayName + " blocks.";
             }
 
-            // Break the single nearest block and collect its drops into the NPC's inventory.
-            final String brokenName = level.getBlockState(nearest).getBlock().getName().getString();
-            if (!level.destroyBlock(nearest, true, npc, 0)) {
+            final String brokenName = level.getBlockState(next).getBlock().getName().getString();
+            if (!level.destroyBlock(next, true, npc, 0)) {
                 return "Failed to mine the " + brokenName + ".";
             }
             NpcData.addExhaustion(npc, 0.005F);
-            int broken = 1;
 
             // Gather the dropped items into the NPC's inventory.
             final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(radius + 2.0, radius + 2.0, radius + 2.0);
@@ -3498,7 +3513,13 @@ public final class NpcToolRegistry {
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }
-            return "Gathered " + broken + " " + displayName + " block(s) and collected " + collected + " item stack(s).";
+            // Practice makes perfect: mining improves the NPC's mining skill.
+            NpcData.addSkillXp(npc, NpcData.SKILL_MINING, 5);
+
+            final int remaining = state.gatherQueue.size();
+            return "Mined the " + brokenName + " and collected " + collected + " item stack(s)."
+                + (remaining > 0 ? " (" + remaining + " more " + displayName + " block(s) queued — call gather again to keep mining.)"
+                                 : " (queue complete.)");
         }
 
         /** Resolves a resource name to a block registry id, trying common suffixes. Returns null if not found. */
