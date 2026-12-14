@@ -49,6 +49,11 @@ public final class NpcConfig {
      * to 8192 if detection fails. Set a positive value to override detection manually.
      */
     private int contextWindow = 0;
+    /**
+     * When true (default), what an AI Player says is shown in an overhead speech bubble above its
+     * head (like a villager) instead of spamming chat. When false, speech falls back to chat-only.
+     */
+    private boolean speechBubbles = true;
 
     public String getBaseUrl() {
         return baseUrl;
@@ -119,6 +124,16 @@ public final class NpcConfig {
         this.contextWindow = Math.max(0, contextWindow);
     }
 
+    /** Returns whether NPC speech is shown in overhead bubbles instead of chat. */
+    public boolean isSpeechBubbles() {
+        return speechBubbles;
+    }
+
+    /** Sets whether NPC speech is shown in overhead bubbles instead of chat. */
+    public void setSpeechBubbles(final boolean speechBubbles) {
+        this.speechBubbles = speechBubbles;
+    }
+
     /** Returns whether an LLM connection is configured (base URL + model set). */
     public boolean isConfigured() {
         return baseUrl != null && !baseUrl.isEmpty() && model != null && !model.isEmpty();
@@ -164,6 +179,9 @@ public final class NpcConfig {
                 if (json.has("contextWindow")) {
                     config.contextWindow = json.get("contextWindow").getAsInt();
                 }
+                if (json.has("speechBubbles")) {
+                    config.speechBubbles = json.get("speechBubbles").getAsBoolean();
+                }
             }
         } catch (final IOException | RuntimeException e) {
             LOGGER.error("Failed to load AI Player config", e);
@@ -186,6 +204,7 @@ public final class NpcConfig {
             json.addProperty("debugTicks", debugTicks);
             json.addProperty("parallelLlm", parallelLlm);
             json.addProperty("contextWindow", contextWindow);
+            json.addProperty("speechBubbles", speechBubbles);
 
             Files.writeString(path, GSON.toJson(json), StandardCharsets.UTF_8);
         } catch (final IOException e) {

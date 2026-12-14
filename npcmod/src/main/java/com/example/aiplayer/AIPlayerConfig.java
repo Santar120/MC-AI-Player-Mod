@@ -27,6 +27,7 @@ public final class AIPlayerConfig {
     public static final ForgeConfigSpec.ConfigValue<Integer> MAX_TOKENS;
     public static final ForgeConfigSpec.ConfigValue<Integer> PARALLEL_LLM;
     public static final ForgeConfigSpec.ConfigValue<Integer> CONTEXT_WINDOW;
+    public static final ForgeConfigSpec.ConfigValue<Boolean> SPEECH_BUBBLES;
     public static final ForgeConfigSpec.ConfigValue<Boolean> DEBUG_TICKS;
 
     static {
@@ -58,6 +59,9 @@ public final class AIPlayerConfig {
         CONTEXT_WINDOW = builder
             .comment("The context window (tokens) that context usage is measured against. 0 = auto-detect from the LLM server (recommended; uses the slot's real active window). Set a positive value to override detection. Default 0.")
             .defineInRange("contextWindow", 0, 0, 100000000);
+        SPEECH_BUBBLES = builder
+            .comment("When true, what an AI Player says is shown in an overhead speech bubble above its head (like a villager) instead of spamming chat. Default true.")
+            .define("speechBubbles", true);
         DEBUG_TICKS = builder
             .comment("When true, each autonomous AI tick is announced in chat (debug aid). Default false.")
             .define("debugTicks", false);
@@ -115,6 +119,9 @@ public final class AIPlayerConfig {
             // must not wipe a manual runtime override.
             if (CONTEXT_WINDOW.get() != null && CONTEXT_WINDOW.get() > 0) {
                 config.setContextWindow(CONTEXT_WINDOW.get());
+            }
+            if (SPEECH_BUBBLES.get() != null) {
+                config.setSpeechBubbles(SPEECH_BUBBLES.get());
             }
             if (DEBUG_TICKS.get() != null) {
                 config.setDebugTicks(DEBUG_TICKS.get());

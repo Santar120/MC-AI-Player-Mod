@@ -25,7 +25,12 @@ public final class AIPlayerMod {
                 () -> new net.minecraftforge.client.ConfigScreenHandler.ConfigScreenFactory(
                     modsScreen -> new AIPlayerConfigScreen(modsScreen))
             );
+            // Client-side: set up the overhead speech-bubble renderer for NPC speech.
+            com.example.aiplayer.client.NpcSpeechBubbles.init();
         }
+
+        // Network channel for NPC speech (server -> client bubbles). Registered on both sides.
+        com.example.aiplayer.network.NpcSpeechPacket.register();
 
         NpcManager.register(context);
         LOGGER.info("AI Player mod loaded");

@@ -306,17 +306,27 @@ public final class NpcToolRegistry {
             }
 
             final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
-            final Component chatMessage = Component.literal("[" + npcName + "] " + message);
 
-            // Broadcast to players within a reasonable range.
+            // Overhead speech bubble: send the message to players tracking this NPC so the client
+            // renders it above the NPC's head (like a villager) instead of only in chat. This keeps
+            // chat clean while still showing what the NPC said.
+            com.example.aiplayer.network.NpcSpeechPacket.sendToTrackers(npc, message);
+
+            // Also broadcast to players within a reasonable range (chat fallback / for players who
+            // prefer chat). Controlled by the "speechBubbles" config: when bubbles are on, we skip
+            // the chat spam; when off, we fall back to chat-only.
             int sent = 0;
-            for (final ServerPlayer player : server.getPlayerList().getPlayers()) {
-                if (player.distanceTo(npc) < 32) {
-                    player.sendSystemMessage(chatMessage);
-                    sent++;
+            final boolean bubblesEnabled = com.example.aiplayer.NpcConfig.load(server).isSpeechBubbles();
+            if (!bubblesEnabled) {
+                final Component chatMessage = Component.literal("[" + npcName + "] " + message);
+                for (final ServerPlayer player : server.getPlayerList().getPlayers()) {
+                    if (player.distanceTo(npc) < 32) {
+                        player.sendSystemMessage(chatMessage);
+                        sent++;
+                    }
                 }
             }
-            return "Said: \"" + message + "\" (heard by " + sent + " player(s))";
+            return "Said: \"" + message + "\" (bubble shown" + (bubblesEnabled ? "" : ", heard by " + sent + " player(s)") + ")";
         }
     }
 

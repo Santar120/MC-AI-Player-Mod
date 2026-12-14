@@ -33,6 +33,7 @@ public final class AIPlayerConfigScreen extends Screen {
     private EditBox maxTokensBox;
     private EditBox parallelLlmBox;
     private EditBox contextWindowBox;
+    private Checkbox speechBubblesBox;
     private Checkbox debugTicksBox;
 
     public AIPlayerConfigScreen(final Screen parent) {
@@ -58,6 +59,13 @@ public final class AIPlayerConfigScreen extends Screen {
         this.parallelLlmBox = this.addRow("Parallel LLM (1-16)", fieldX, y, String.valueOf(AIPlayerConfig.PARALLEL_LLM.get()));
         y += ROW_HEIGHT;
         this.contextWindowBox = this.addRow("Context window (0=auto)", fieldX, y, String.valueOf(AIPlayerConfig.CONTEXT_WINDOW.get()));
+        y += ROW_HEIGHT;
+
+        this.speechBubblesBox = Checkbox.builder(Component.literal("Show speech in bubbles above heads (not chat)"), this.font)
+            .pos(this.width / 2 - LABEL_OFFSET, y)
+            .selected(AIPlayerConfig.SPEECH_BUBBLES.get())
+            .build();
+        this.addRenderableWidget(this.speechBubblesBox);
         y += ROW_HEIGHT;
 
         this.debugTicksBox = Checkbox.builder(Component.literal("Announce AI cycles in chat (debug)"), this.font)
@@ -110,6 +118,7 @@ public final class AIPlayerConfigScreen extends Screen {
         setInt(AIPlayerConfig.MAX_TOKENS, this.maxTokensBox, 1, 32768);
         setInt(AIPlayerConfig.PARALLEL_LLM, this.parallelLlmBox, 1, 16);
         setInt(AIPlayerConfig.CONTEXT_WINDOW, this.contextWindowBox, 0, 100000000);
+        AIPlayerConfig.SPEECH_BUBBLES.set(this.speechBubblesBox.selected());
         AIPlayerConfig.DEBUG_TICKS.set(this.debugTicksBox.selected());
 
         AIPlayerConfig.SPEC.save();
