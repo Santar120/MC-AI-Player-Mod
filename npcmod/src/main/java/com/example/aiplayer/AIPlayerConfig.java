@@ -67,10 +67,11 @@ public final class AIPlayerConfig {
      * Called once during mod construction.
      */
     public static void register(final ModContainer container) {
-        container.addConfig(new ModConfig(ModConfig.Type.COMMON, SPEC, container, MODID));
+        // Use a distinct config file name ("aiplayer-settings") so it doesn't collide with the
+        // "aiplayer/" folder that holds the per-NPC JSON data — Forge's config loader would otherwise
+        // try to parse that folder as a config file and crash with "No suitable format for aiplayer".
+        container.addConfig(new ModConfig(ModConfig.Type.COMMON, SPEC, container, "aiplayer-settings"));
     }
-
-    private static final String MODID = "aiplayer";
 
     /**
      * Syncs the GUI config values into the runtime {@link NpcConfig} JSON (so the mod actually uses
