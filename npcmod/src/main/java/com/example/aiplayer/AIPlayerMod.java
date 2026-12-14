@@ -16,6 +16,17 @@ public final class AIPlayerMod {
         // NpcConfig JSON on the first server tick (see NpcManager.onServerTick).
         AIPlayerConfig.register(context.getContainer());
 
+        // Forge 26.4 ships no built-in config screen: the mods-screen Config button only becomes
+        // clickable when the mod registers a ConfigScreenFactory extension point (otherwise it
+        // stays greyed out). Register our own settings screen, client-side only.
+        if (net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.CLIENT) {
+            context.getContainer().registerExtensionPoint(
+                net.minecraftforge.client.ConfigScreenHandler.ConfigScreenFactory.class,
+                () -> new net.minecraftforge.client.ConfigScreenHandler.ConfigScreenFactory(
+                    modsScreen -> new AIPlayerConfigScreen(modsScreen))
+            );
+        }
+
         NpcManager.register(context);
         LOGGER.info("AI Player mod loaded");
     }

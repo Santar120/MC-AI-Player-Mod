@@ -115,6 +115,11 @@ public final class NpcSession {
             if (Files.exists(path)) {
                 final String content = Files.readString(path, StandardCharsets.UTF_8);
                 try (final JsonReader reader = new JsonReader(new StringReader(content))) {
+                    // JSONL is a STREAM of top-level JSON values. Strict JSON allows only ONE
+                    // top-level value, so a second object trips checkLenient() ("malformed JSON").
+                    // Lenient mode is exactly what gson provides for reading concatenated values,
+                    // and it also accepts the legacy pretty-printed (multi-line) format.
+                    reader.setLenient(true);
                     while (reader.peek() != JsonToken.END_DOCUMENT) {
                         messages.add(NpcSession.fromJson(GSON.fromJson(reader, JsonObject.class)));
                     }

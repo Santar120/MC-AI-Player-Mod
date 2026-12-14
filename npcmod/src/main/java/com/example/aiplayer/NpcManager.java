@@ -433,8 +433,24 @@ public final class NpcManager {
     /** Whether the GUI config has been synced into the runtime config on this server session. */
     private static boolean configSynced = false;
 
+    /** The most recent server instance, so client-side code (the config screen) can re-sync. */
+    private static volatile MinecraftServer lastServer;
+
+    /**
+     * Re-syncs the GUI config into the runtime config. Called from the config screen after the user
+     * saves, so changes apply immediately when a world is loaded (no restart needed). No-op when no
+     * server is running (e.g. editing settings from the title screen — the sync happens on world load).
+     */
+    public static void resyncRuntimeConfig() {
+        final MinecraftServer server = lastServer;
+        if (server != null) {
+            AIPlayerConfig.syncToRuntime(server);
+        }
+    }
+
     @SubscribeEvent
     static void onServerTick(final TickEvent.ServerTickEvent.Pre event) {
+        lastServer = event.server();
         // On the first server tick, sync the in-game GUI config (Forge config) into the runtime
         // NpcConfig JSON, so whatever the user set in the mod settings screen is what the mod uses.
         if (!configSynced) {
@@ -1146,9 +1162,13 @@ public final class NpcManager {
                         // window each NPC is using and how to size their parallel_llm.
                         if (sleepConfig.isDebugTicks()) {
                             final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : npc.getUUID().toString();
+                            // Troubleshooting aid: show how many session messages the NPC actually has
+                            // loaded, so a session that keeps resetting to zero is obvious at a glance.
+                            final int sessionMessages = NpcSession.load(finalServer, npc.getUUID()).size();
                             finalServer.getPlayerList().broadcastSystemMessage(
                                 net.minecraft.network.chat.Component.literal("[AI cycle] " + npcName
-                                    + " — context: " + usedTokens + "/" + windowTokens + " tokens (" + percentage + "%)"), false);
+                                    + " — context: " + usedTokens + "/" + windowTokens + " tokens (" + percentage
+                                    + "%), session: " + sessionMessages + " msgs"), false);
                         }
 
                         // Sleep gate: if context usage is at/above the threshold, the NPC sleeps. If
