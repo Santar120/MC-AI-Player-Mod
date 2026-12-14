@@ -85,6 +85,7 @@ public final class NpcToolRegistry {
         tools.add(new SetGoalTool());
         tools.add(new TradeTool());
         tools.add(new RepairTool());
+        tools.add(new FindResourceTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -415,33 +416,39 @@ public final class NpcToolRegistry {
             final net.minecraft.core.BlockPos below = feet.below();
             sb.append("You stand on: ").append(describeBlock(level.getBlockState(below))).append(".%n");
 
-            // Raycast in front of the NPC until it hits a solid wall (or up to 8 chunks = 128 blocks),
-            // so it can see far down open space (spot trees/resources at a distance) but stops at walls.
-            // Reports the notable blocks it sees along the way.
+            // Scan a wide cone in front of the NPC (multiple columns + foot and eye heights) out to
+            // 8 chunks, so it reliably spots trees/structures even when they're slightly off-center or
+            // only visible at eye level. Reports the notable blocks it sees, nearest first.
             sb.append("In front of you: ");
             boolean foundAnything = false;
             int reported = 0;
             final int maxViewDistance = 128; // 8 chunks
-            boolean hitWall = false;
-            for (int dist = 1; dist <= maxViewDistance; dist++) {
-                final net.minecraft.core.BlockPos front = feet.relative(facing, dist);
-                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(front);
-                if (!state.isAir()) {
-                    // A solid block: report it (up to a few), and if it's a full/cube block, treat it as
-                    // a wall that blocks further vision.
-                    if (reported < 6) {
-                        sb.append(describeBlock(state)).append(" at distance ").append(dist).append("; ");
-                        foundAnything = true;
-                        reported++;
+            // Scan a few columns across (left/center/right) and two heights (feet, eyes) so a tree
+            // trunk or wall isn't missed by a single-pixel ray.
+            final net.minecraft.core.Direction left = facing.getClockWise();
+            final net.minecraft.core.Direction right = facing.getCounterClockWise();
+            for (int dist = 1; dist <= maxViewDistance && reported < 8; dist++) {
+                // Three columns: center, left, right (offset by the side directions).
+                for (final net.minecraft.core.BlockPos base : new net.minecraft.core.BlockPos[] {
+                        feet.relative(facing, dist),
+                        feet.relative(facing, dist).relative(left),
+                        feet.relative(facing, dist).relative(right)}) {
+                    // Two heights: at the NPC's feet and at eye level (above).
+                    for (final net.minecraft.core.BlockPos pos : new net.minecraft.core.BlockPos[] {
+                            base, base.above()}) {
+                        final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                        if (!state.isAir()) {
+                            if (reported < 8) {
+                                sb.append(describeBlock(state)).append(" at distance ").append(dist).append("; ");
+                                foundAnything = true;
+                                reported++;
+                            }
+                        }
                     }
-                    // Most solid blocks block vision; leaves/grass/fences etc. are see-through-ish, but
-                    // for simplicity any solid block stops the raycast (a wall).
-                    hitWall = true;
-                    break;
                 }
             }
             if (!foundAnything) {
-                sb.append(hitWall ? "a wall right in front of you; " : "nothing solid in view ahead (open space up to 8 chunks); ");
+                sb.append("nothing solid in view ahead (open space up to 8 chunks); ");
             }
             sb.append("%n");
 
@@ -907,8 +914,23 @@ public final class NpcToolRegistry {
             properties.add("turn", turn);
             final JsonObject steps = new JsonObject();
             steps.addProperty("type", "integer");
-            steps.addProperty("description", "Optional: how many steps to walk (default 1, max 8).");
+            steps.addProperty("description", "Optional: how many steps to walk (default 1, max 8). Used for short relative moves.");
             properties.add("steps", steps);
+
+            // Optional absolute destination for long-distance point-to-point travel: walk to (to_x,
+            // to_y, to_z) anywhere within ~8 chunks. The NPC walks there smoothly across turns.
+            final JsonObject toX = new JsonObject();
+            toX.addProperty("type", "integer");
+            toX.addProperty("description", "Optional: absolute X of the destination to walk to (use with to_y and to_z).");
+            properties.add("to_x", toX);
+            final JsonObject toY = new JsonObject();
+            toY.addProperty("type", "integer");
+            toY.addProperty("description", "Optional: absolute Y of the destination to walk to (use with to_x and to_z).");
+            properties.add("to_y", toY);
+            final JsonObject toZ = new JsonObject();
+            toZ.addProperty("type", "integer");
+            toZ.addProperty("description", "Optional: absolute Z of the destination to walk to (use with to_x and to_y).");
+            properties.add("to_z", toZ);
 
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
@@ -921,9 +943,11 @@ public final class NpcToolRegistry {
             final String walk = arguments.has("walk") ? arguments.get("walk").getAsString().toLowerCase() : "";
             final String turn = arguments.has("turn") ? arguments.get("turn").getAsString().toLowerCase() : "";
             final int steps = arguments.has("steps") ? Math.max(1, Math.min(8, arguments.get("steps").getAsInt())) : 1;
+            final boolean hasDestination = arguments.has("to_x") && arguments.has("to_y") && arguments.has("to_z");
 
-            if (walk.isEmpty() && turn.isEmpty()) {
-                return "Error: provide at least one of 'walk' (forward/backward/left/right) or 'turn' (north/south/east/west).";
+            if (walk.isEmpty() && turn.isEmpty() && !hasDestination) {
+                return "Error: provide at least one of 'walk' (forward/backward/left/right), 'turn' "
+                    + "(north/south/east/west), or a destination (to_x, to_y, to_z).";
             }
 
             // Turn to face a compass direction first (if requested).
@@ -940,22 +964,52 @@ public final class NpcToolRegistry {
                 npc.setYHeadRot(yaw);
             }
 
-            // Walk in the requested direction relative to where the NPC now faces.
+            final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+
+            // Point-to-point travel: walk to an absolute destination (anywhere within ~8 chunks). The
+            // NPC walks there smoothly across turns; the tick budget scales with the distance.
+            if (hasDestination && state != null) {
+                final net.minecraft.core.BlockPos dest = new net.minecraft.core.BlockPos(
+                    arguments.get("to_x").getAsInt(), arguments.get("to_y").getAsInt(), arguments.get("to_z").getAsInt());
+                final double distance = npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(dest));
+                if (distance > 128) {
+                    return "That destination (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
+                        + ") is too far away (over 8 chunks). Pick something closer.";
+                }
+                state.walkTarget = net.minecraft.world.phys.Vec3.atCenterOf(dest);
+                // Budget: ~4 ticks per block of distance, plus slack for terrain.
+                state.walkStepsRemaining = (int) (distance * 4) + 40;
+                state.walkTickCounter = 0;
+                // Face the destination.
+                final float yaw = (float) (Math.toDegrees(Math.atan2(-(dest.getX() - npc.getX()), -(dest.getZ() - npc.getZ()))));
+                npc.setYRot(yaw);
+                npc.setYBodyRot(yaw);
+                npc.setYHeadRot(yaw);
+                return "Walking to (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ() + ") — about "
+                    + String.format("%.0f", distance) + " blocks away. I'll keep walking there across turns.";
+            }
+
+            // Walk in the requested direction relative to where the NPC now faces. The target is
+            // `steps` blocks away in that direction, so "walk forward 3" actually walks 3 blocks
+            // (not 1 block with 3 countdown ticks).
             if (!walk.isEmpty()) {
                 final net.minecraft.core.Direction facing = npc.getDirection();
-                final net.minecraft.core.BlockPos target = switch (walk) {
-                    case "backward" -> npc.blockPosition().relative(facing.getOpposite());
-                    case "left" -> npc.blockPosition().relative(facing.getClockWise());
-                    case "right" -> npc.blockPosition().relative(facing.getCounterClockWise());
-                    default -> npc.blockPosition().relative(facing); // forward
+                final net.minecraft.core.Direction walkDir = switch (walk) {
+                    case "backward" -> facing.getOpposite();
+                    case "left" -> facing.getClockWise();
+                    case "right" -> facing.getCounterClockWise();
+                    default -> facing; // forward
                 };
+                // Target = the NPC's position offset `steps` blocks in the walk direction.
+                final net.minecraft.core.BlockPos target = npc.blockPosition().relative(walkDir, steps);
 
-                // Set a smooth-walk target that the NPC's tick handler progresses over time (one step
-                // per few ticks), so the NPC visibly strides instead of snapping in a single tick.
-                final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+                // Set a smooth-walk target that the NPC's tick handler progresses over time, so the
+                // NPC visibly strides to the target instead of snapping. walkStepsRemaining is a
+                // tick-budget safety cap: enough ticks to cover `steps` blocks at the walking pace
+                // (0.25 blocks/tick), plus some slack in case the NPC bumps into terrain.
                 if (state != null) {
                     state.walkTarget = net.minecraft.world.phys.Vec3.atCenterOf(target);
-                    state.walkStepsRemaining = steps;
+                    state.walkStepsRemaining = (steps * 4) + 20; // ticks of budget (4 ticks/block + slack)
                     state.walkTickCounter = 0;
                 }
             }
@@ -3163,6 +3217,155 @@ public final class NpcToolRegistry {
                     return;
                 }
             }
+        }
+    }
+
+    /**
+     * find_resource — scan a wide radius (up to 8 chunks) for a specific material (e.g. trees/logs,
+     * stone, sand) and report the NEAREST few matches with their coordinates and distance. This is
+     * how the NPC locates resources to walk to and gather, without dumping every block into a giant
+     * list — just the closest handful, sorted by distance.
+     */
+    private final class FindResourceTool implements Tool {
+        /** How far (in blocks) to scan for the resource (8 chunks = 128 blocks). */
+        private static final int SCAN_RADIUS = 128;
+        /** How many nearest matches to report. */
+        private static final int MAX_RESULTS = 8;
+
+        @Override
+        public String name() {
+            return "find_resource";
+        }
+
+        @Override
+        public String description() {
+            return "Find the nearest source of a material within 8 chunks (e.g. 'wood'/'logs' for trees, "
+                + "'stone', 'sand', 'coal'). Reports the closest few matches with their coordinates and "
+                + "distance, so you know where to walk to gather it. Use this before walking to a resource.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject resource = new JsonObject();
+            resource.addProperty("type", "string");
+            resource.addProperty("description", "The material to find: 'wood'/'logs' (trees), 'stone', 'sand', 'coal', or any block name.");
+            properties.add("resource", resource);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("resource");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String resource = arguments.has("resource") ? arguments.get("resource").getAsString().trim().toLowerCase() : "";
+            if (resource.isEmpty()) {
+                return "Error: 'resource' is required (e.g. 'wood', 'stone', 'sand').";
+            }
+
+            // Resolve what to look for: "wood"/"logs" -> the LOGS tag (all tree trunks); else a block.
+            final java.util.function.Predicate<net.minecraft.world.level.block.Block> matcher;
+            final String displayName;
+            if (resource.equals("wood") || resource.equals("logs") || resource.equals("log") || resource.equals("tree")) {
+                matcher = block -> block.defaultBlockState().is(net.minecraft.tags.BlockTags.LOGS);
+                displayName = "wood (logs)";
+            } else {
+                final net.minecraft.resources.Identifier blockId = net.minecraft.resources.Identifier.tryParse("minecraft:" + resource);
+                final net.minecraft.world.level.block.Block targetBlock = blockId != null
+                    ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId) : null;
+                if (targetBlock == null) {
+                    return "Error: I don't recognize the resource '" + resource + "'. Try 'wood', 'stone', 'sand', or an exact block name.";
+                }
+                matcher = block -> block == targetBlock;
+                displayName = resource;
+            }
+
+            // Scan a radius around the NPC for matching blocks, keeping the nearest few. Only blocks
+            // the NPC could actually SEE (line of sight, not hidden behind solid walls) are reported —
+            // no "cheating" by knowing what's behind stone/cobblestone.
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            final java.util.List<net.minecraft.core.BlockPos> matches = new java.util.ArrayList<>();
+            // Scan in a coarse grid for efficiency (every 2 blocks) rather than every single block.
+            final int step = 2;
+            for (int dx = -SCAN_RADIUS; dx <= SCAN_RADIUS; dx += step) {
+                for (int dy = -32; dy <= 32; dy += step) {
+                    for (int dz = -SCAN_RADIUS; dz <= SCAN_RADIUS; dz += step) {
+                        final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                        final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                        if (!state.isAir() && matcher.test(state.getBlock()) && hasLineOfSight(level, origin, pos)) {
+                            matches.add(pos);
+                        }
+                    }
+                }
+            }
+
+            if (matches.isEmpty()) {
+                return "I couldn't find any " + displayName + " within 8 chunks of me.";
+            }
+
+            // Sort by distance to the NPC and report the nearest few.
+            matches.sort((a, b) -> Double.compare(a.distSqr(origin), b.distSqr(origin)));
+            final StringBuilder sb = new StringBuilder();
+            sb.append("Found ").append(matches.size()).append(" ").append(displayName).append(" block(s) within 8 chunks. Nearest:");
+            int reported = 0;
+            for (final net.minecraft.core.BlockPos pos : matches) {
+                if (reported >= MAX_RESULTS) {
+                    break;
+                }
+                final double dist = Math.sqrt(pos.distSqr(origin));
+                sb.append("\n - (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ") ~" + String.format("%.0f", dist) + " blocks away");
+                reported++;
+            }
+            sb.append("\nWalk to the nearest one (use move with to_x/to_y/to_z) and gather it.");
+            return sb.toString();
+        }
+
+        /**
+         * Returns true if there's a clear line of sight from the NPC's eyes to the target block — i.e.
+         * no solid, opaque block blocks the view. This prevents the NPC from "cheating" by knowing
+         * about resources hidden behind stone/cobblestone/walls. Uses a simple raycast stepping from
+         * the NPC toward the target; if any solid block is hit before reaching it, there's no LOS.
+         */
+        private boolean hasLineOfSight(final net.minecraft.world.level.Level level, final net.minecraft.core.BlockPos from,
+                                       final net.minecraft.core.BlockPos to) {
+            final net.minecraft.world.phys.Vec3 fromVec = net.minecraft.world.phys.Vec3.atCenterOf(from.above()); // eye level
+            final net.minecraft.world.phys.Vec3 toVec = net.minecraft.world.phys.Vec3.atCenterOf(to);
+            final double dx = toVec.x - fromVec.x;
+            final double dy = toVec.y - fromVec.y;
+            final double dz = toVec.z - fromVec.z;
+            final double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (distance < 0.001) {
+                return true;
+            }
+            // Step along the ray in small increments; if we hit a solid opaque block before the target,
+            // there's no line of sight.
+            final double stepSize = 0.5;
+            final int steps = (int) Math.ceil(distance / stepSize);
+            for (int i = 1; i < steps; i++) {
+                final double t = (double) i / steps;
+                final net.minecraft.core.BlockPos check = new net.minecraft.core.BlockPos(
+                    (int) Math.floor(fromVec.x + dx * t),
+                    (int) Math.floor(fromVec.y + dy * t),
+                    (int) Math.floor(fromVec.z + dz * t)
+                );
+                // Skip the target block itself and its immediate vicinity.
+                if (check.equals(to)) {
+                    continue;
+                }
+                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(check);
+                if (!state.isAir() && state.isSolid()) {
+                    // A solid block blocks the view (transparent blocks like glass/leaves/water are not
+                    // solid, so they don't block sight — good enough for fairness).
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

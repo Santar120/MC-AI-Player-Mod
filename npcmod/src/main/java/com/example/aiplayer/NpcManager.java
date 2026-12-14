@@ -753,7 +753,7 @@ public final class NpcManager {
      * if there's no ground), and the walk ends when the steps run out or the NPC reaches the target.
      */
     private static void tickSmoothWalk(final Mannequin mannequin, final NpcState state) {
-        if (state.walkTarget == null || state.walkStepsRemaining <= 0) {
+        if (state.walkTarget == null) {
             return;
         }
 
@@ -761,7 +761,7 @@ public final class NpcManager {
         final double dx = state.walkTarget.x - mannequin.getX();
         final double dz = state.walkTarget.z - mannequin.getZ();
         final double dist = Math.sqrt(dx * dx + dz * dz);
-        if (dist < 0.2) {
+        if (dist < 0.3) {
             // Reached the target: stop walking.
             state.walkTarget = null;
             state.walkStepsRemaining = 0;
@@ -780,7 +780,8 @@ public final class NpcManager {
         mannequin.setYBodyRot(yaw);
         mannequin.setYHeadRot(yaw);
 
-        // Count down the walk budget and apply a little exhaustion for the effort.
+        // Safety cap: stop after the walk budget is exhausted (in case the NPC gets stuck and can't
+        // reach the target). Apply a little exhaustion for the effort.
         state.walkStepsRemaining--;
         NpcData.addExhaustion(mannequin, 0.005F);
         if (state.walkStepsRemaining <= 0) {
