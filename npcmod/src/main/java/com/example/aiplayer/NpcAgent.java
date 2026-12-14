@@ -33,6 +33,15 @@ public final class NpcAgent {
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /**
+     * Returns the context window detected from the LLM server (tokens), or 0 if detection hasn't
+     * run yet or failed. Used by the config screen to show the user the real value behind
+     * "context window = 0 (auto)".
+     */
+    public static int getDetectedContextWindow() {
+        return DETECTED_CONTEXT_WINDOW.get();
+    }
+
+    /**
      * Kicks off a one-shot background detection of the LLM server's real context window, so the
      * debug-tick display and the sleep gate measure against the actual limit instead of the 8192
      * fallback. No-op if detection already ran, the config has a manual override, or no LLM is
