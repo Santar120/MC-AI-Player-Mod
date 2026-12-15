@@ -100,6 +100,7 @@ public final class NpcToolRegistry {
         tools.add(new ExploredLatticeTool());
         tools.add(new MineBlockTool());
         tools.add(new PlaceBlockTool());
+        tools.add(new BuildShelterTool());
         tools.add(new EatTool());
         tools.add(new MoveTool());
         tools.add(new JumpTool());
@@ -1068,7 +1069,8 @@ public final class NpcToolRegistry {
                 + "in front, left, right, above, below, or give its coordinates. To climb a one-block step, "
                 + "keep the raised support block intact, clear the two blocks above it for headroom, then jump "
                 + "onto it. The up direction mines only the single block directly above your feet; use coordinates "
-                + "for the second clearance block.";
+                + "for the second clearance block. Blocks recorded in your own structure are protected; set "
+                + "demolish=true only when intentionally tearing down that structure.";
         }
 
         @Override
@@ -1102,6 +1104,11 @@ public final class NpcToolRegistry {
             z.addProperty("type", "integer");
             z.addProperty("description", "Optional absolute Z coordinate (use with x and y).");
             properties.add("z", z);
+            final JsonObject demolish = new JsonObject();
+            demolish.addProperty("type", "boolean");
+            demolish.addProperty("description",
+                "Optional; set true only when intentionally demolishing a block recorded in your own build.");
+            properties.add("demolish", demolish);
 
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
@@ -1138,6 +1145,14 @@ public final class NpcToolRegistry {
             if (target.equals(feet.below())) {
                 return CompletableFuture.completedFuture("Blocked: that block supports your feet. Do not dig straight down; move beside the block and mine horizontally instead.");
             }
+            final boolean demolishBlueprintBlock =
+                arguments.has("demolish") && arguments.get("demolish").getAsBoolean();
+            if (!demolishBlueprintBlock && server != null
+                    && NpcBlueprint.load(server, npc.getUUID()).getBlock(target) != null) {
+                return CompletableFuture.completedFuture(
+                    "Blocked: that block belongs to your recorded build. Leave it intact or use repair if it is damaged. "
+                        + "Only set demolish=true when intentionally tearing it down.");
+            }
 
             final String owner = NpcManager.getTerritoryOwner(level, target, npc.getUUID());
             if (owner != null) {
@@ -1153,7 +1168,7 @@ public final class NpcToolRegistry {
             }
 
             equipMiningTool(state);
-            return NpcManager.beginMining(npc, target, false, null, 2, 5);
+            return NpcManager.beginMining(npc, target, false, demolishBlueprintBlock, null, 2, 5);
         }
 
         @Override
@@ -1192,8 +1207,8 @@ public final class NpcToolRegistry {
             return "Place a block from your inventory to build. Specify the block by its registry id "
                 + "(e.g. minecraft:oak_planks). You must have that block in your inventory. You can place "
                 + "either RELATIVE to you (front/left/right/up/down/below) or at ABSOLUTE coordinates "
-                + "(give x, y, z) — use absolute coordinates to build structured things like a house "
-                + "methodically, laying out a floor plan without having to stand at every spot.";
+                + "(give x, y, z) for a single block or small modification. For a whole house or shelter, "
+                + "use build_shelter instead of improvising many placements.";
         }
 
         @Override
@@ -1353,6 +1368,314 @@ public final class NpcToolRegistry {
             // Practice makes perfect: building improves the NPC's building skill.
             NpcData.addSkillXp(npc, NpcData.SKILL_BUILDING, 5);
             return "Placed " + blockArg + " at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+        }
+    }
+
+    private final class BuildShelterTool implements Tool {
+        private static final int WIDTH = 5;
+        private static final int WALL_HEIGHT = 3;
+        private static final int ROOF_Y = WALL_HEIGHT;
+        private static final int REQUIRED_BLOCKS = 71;
+        private static final double MAX_SITE_DISTANCE = 12.0D;
+
+        @Override
+        public String name() {
+            return "build_shelter";
+        }
+
+        @Override
+        public String description() {
+            return "Build one deterministic 5x5 starter shelter from a solid, non-falling block in your inventory. "
+                + "It has a 3-block-high perimeter, a 1-block-wide 2-block-high doorway on the north (minimum-Z) "
+                + "side, a flat roof, and uses the natural ground as its floor: 71 blocks total. Provide block "
+                + "(registry id) and x,y,z for the minimum-X/minimum-Z corner at standing floor height. "
+                + "The whole footprint must be flat, dry, clear, loaded, and nearby. The tool validates the full "
+                + "site and material count before changing anything, then records the structure for repair and "
+                + "protection from accidental mining. Use this instead of placing a house block by block.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject block = new JsonObject();
+            block.addProperty("type", "string");
+            block.addProperty("description", "A full-collision non-falling block id, such as minecraft:oak_planks or minecraft:sandstone.");
+            properties.add("block", block);
+            for (final String coordinate : new String[] {"x", "y", "z"}) {
+                final JsonObject property = new JsonObject();
+                property.addProperty("type", "integer");
+                property.addProperty("description", coordinate.equals("y")
+                    ? "Standing-floor height; the foundation surface must be at y-1."
+                    : "The minimum-" + coordinate.toUpperCase() + " coordinate of the 5x5 footprint.");
+                properties.add(coordinate, property);
+            }
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("block");
+            required.add("x");
+            required.add("y");
+            required.add("z");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String blockArg = arguments.has("block") ? arguments.get("block").getAsString() : "";
+            final net.minecraft.resources.Identifier blockId = net.minecraft.resources.Identifier.tryParse(blockArg);
+            if (blockId == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(blockId)) {
+                return "Error: provide a valid block registry id, such as minecraft:oak_planks.";
+            }
+            if (!arguments.has("x") || !arguments.has("y") || !arguments.has("z")) {
+                return "Error: provide all of x, y, and z for the shelter's minimum-X/minimum-Z corner and floor height.";
+            }
+            final net.minecraft.world.level.block.Block block =
+                net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId);
+            if (block instanceof net.minecraft.world.level.block.FallingBlock) {
+                return "Unsafe shelter material: sand, gravel, concrete powder, and other falling blocks can collapse. "
+                    + "Use a stable full block such as sandstone or planks.";
+            }
+
+            final net.minecraft.world.level.Level level = npc.level();
+            final net.minecraft.core.BlockPos origin = new net.minecraft.core.BlockPos(
+                arguments.get("x").getAsInt(), arguments.get("y").getAsInt(), arguments.get("z").getAsInt());
+            final net.minecraft.core.BlockPos center = origin.offset(2, 0, 2);
+            if (npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(center)) > MAX_SITE_DISTANCE) {
+                return "The shelter site is too far away. Move within 12 blocks of its center before building.";
+            }
+            final int minBuildY = level.dimensionType().minY();
+            final int maxBuildY = minBuildY + level.dimensionType().height();
+            if (origin.getY() <= minBuildY || origin.getY() + ROOF_Y >= maxBuildY) {
+                return "The shelter would extend outside this world's build height.";
+            }
+
+            final net.minecraft.world.level.block.state.BlockState desiredState = block.defaultBlockState();
+            if (!hasFullCollision(level, origin, desiredState)) {
+                return "Unsafe shelter material: choose a full-collision solid block, not slabs, stairs, plants, or decorative blocks.";
+            }
+
+            final java.util.List<net.minecraft.core.BlockPos> targets = shelterPositions(origin);
+            if (targets.size() != REQUIRED_BLOCKS) {
+                return "Internal shelter template error: expected " + REQUIRED_BLOCKS
+                    + " positions but generated " + targets.size() + ". No blocks were placed.";
+            }
+            final com.example.aiplayer.Region protectedRegions =
+                server == null ? null : com.example.aiplayer.Region.load(server);
+            int alreadyPresent = 0;
+            int needed = 0;
+            for (int dx = 0; dx < WIDTH; dx++) {
+                for (int dz = 0; dz < WIDTH; dz++) {
+                    final net.minecraft.core.BlockPos support = origin.offset(dx, -1, dz);
+                    if (!level.hasChunkAt(support)) {
+                        return "The shelter site is not fully loaded. Choose a nearby loaded flat area.";
+                    }
+                    final net.minecraft.world.level.block.state.BlockState supportState = level.getBlockState(support);
+                    if (!supportState.getFluidState().isEmpty()
+                            || !hasFullCollision(level, support, supportState)) {
+                        return "The shelter site must have dry, full-block ground across the entire 5x5 footprint. "
+                            + "Choose a flatter, supported area.";
+                    }
+                }
+            }
+            for (int dx = 1; dx < WIDTH - 1; dx++) {
+                for (int dz = 1; dz < WIDTH - 1; dz++) {
+                    for (int dy = 0; dy < WALL_HEIGHT; dy++) {
+                        final net.minecraft.core.BlockPos interior = origin.offset(dx, dy, dz);
+                        if (!level.hasChunkAt(interior)) {
+                            return "The shelter site is not fully loaded. Choose a nearby loaded flat area.";
+                        }
+                        if (!level.getBlockState(interior).isAir()
+                                || !level.getFluidState(interior).isEmpty()) {
+                            return "The shelter interior is obstructed at (" + interior.getX() + ", "
+                                + interior.getY() + ", " + interior.getZ()
+                                + "). Clear it before building; no blocks were placed.";
+                        }
+                    }
+                }
+            }
+            for (int dy = 0; dy < 2; dy++) {
+                final net.minecraft.core.BlockPos doorway = origin.offset(WIDTH / 2, dy, 0);
+                if (!level.hasChunkAt(doorway)) {
+                    return "The shelter site is not fully loaded. Choose a nearby loaded flat area.";
+                }
+                if (!level.getBlockState(doorway).isAir()
+                        || !level.getFluidState(doorway).isEmpty()) {
+                    return "The shelter doorway is obstructed at (" + doorway.getX() + ", "
+                        + doorway.getY() + ", " + doorway.getZ()
+                        + "). Clear it before building; no blocks were placed.";
+                }
+            }
+
+            for (final net.minecraft.core.BlockPos target : targets) {
+                if (!level.hasChunkAt(target)) {
+                    return "The shelter site is not fully loaded. Choose a nearby loaded flat area.";
+                }
+                final String owner = protectedRegions == null
+                    ? NpcManager.getTerritoryOwner(level, target, npc.getUUID())
+                    : NpcManager.getTerritoryOwner(level, target, npc.getUUID(), protectedRegions);
+                if (owner != null) {
+                    return "Blocked: (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                        + ") is inside " + owner + "'s territory. Choose another site.";
+                }
+                if (!level.getFluidState(target).isEmpty()) {
+                    return "The shelter has a fluid obstruction at (" + target.getX() + ", "
+                        + target.getY() + ", " + target.getZ() + "). Choose a dry site; no blocks were placed.";
+                }
+                final net.minecraft.world.level.block.state.BlockState current = level.getBlockState(target);
+                if (current.is(block)) {
+                    alreadyPresent++;
+                    continue;
+                }
+                if (!current.isAir()) {
+                    return "The shelter site is obstructed at (" + target.getX() + ", "
+                        + target.getY() + ", " + target.getZ()
+                        + "). Clear the conflicting block first; no shelter blocks were placed.";
+                }
+                final String obstruction = placementObstruction(level, target, desiredState);
+                if (obstruction != null) {
+                    return obstruction + " No shelter blocks were placed.";
+                }
+                needed++;
+            }
+
+            final int available = countBlockItems(block);
+            if (available < needed) {
+                return "Not enough " + blockArg + ": this shelter needs " + needed + " more block(s), "
+                    + "but you have " + available + ". Gather or craft a stable building material first.";
+            }
+
+            final MinecraftServer activeServer = level.getServer();
+            if (activeServer == null) {
+                return "Cannot build a shelter without an active server.";
+            }
+            final NpcBlueprint blueprint = NpcBlueprint.load(activeServer, npc.getUUID());
+            int placed = 0;
+            for (final net.minecraft.core.BlockPos target : targets) {
+                if (level.getBlockState(target).is(block)) {
+                    continue;
+                }
+                if (!level.setBlock(target, desiredState, 3, 512)) {
+                    for (final net.minecraft.core.BlockPos recorded : targets) {
+                        if (level.getBlockState(recorded).is(block)) {
+                            blueprint.setBlock(recorded, blockId.toString());
+                        }
+                    }
+                    final boolean saved = NpcBlueprint.save(activeServer, npc.getUUID(), blueprint);
+                    NpcFileStorage.save(activeServer, npc);
+                    return "Shelter build stopped after placing " + placed + " of " + needed
+                        + " required block(s). " + (saved
+                            ? "The placed blocks are recorded. "
+                            : "The repair blueprint could not be saved; do not rely on repair protection. ")
+                        + "Resolve the obstruction and call build_shelter again to finish.";
+                }
+                if (!consumeBlockItem(block)) {
+                    for (final net.minecraft.core.BlockPos recorded : targets) {
+                        if (level.getBlockState(recorded).is(block)) {
+                            blueprint.setBlock(recorded, blockId.toString());
+                        }
+                    }
+                    final boolean saved = NpcBlueprint.save(activeServer, npc.getUUID(), blueprint);
+                    NpcFileStorage.save(activeServer, npc);
+                    return "Shelter placement succeeded but inventory accounting failed. "
+                        + (saved ? "The placed blocks were recorded. " : "The repair blueprint could not be saved. ")
+                        + "Stop and inspect the world and inventory before retrying.";
+                }
+                placed++;
+            }
+
+            for (final net.minecraft.core.BlockPos target : targets) {
+                if (!level.getBlockState(target).is(block)) {
+                    for (final net.minecraft.core.BlockPos recorded : targets) {
+                        if (level.getBlockState(recorded).is(block)) {
+                            blueprint.setBlock(recorded, blockId.toString());
+                        }
+                    }
+                    final boolean saved = NpcBlueprint.save(activeServer, npc.getUUID(), blueprint);
+                    NpcFileStorage.save(activeServer, npc);
+                    return "Shelter verification failed: some expected blocks are missing. Existing placed blocks "
+                        + (saved ? "were recorded; " : "could not be recorded; ")
+                        + "inspect the site and retry build_shelter.";
+                }
+                blueprint.setBlock(target, blockId.toString());
+            }
+
+            if (!NpcBlueprint.save(activeServer, npc.getUUID(), blueprint)) {
+                return "Shelter blocks were placed and verified, but the repair blueprint could not be saved. "
+                    + "Do not mark the build step complete; check the server log and retry build_shelter.";
+            }
+            NpcData.setHome(npc, center);
+            if (placed > 0) {
+                NpcData.addSkillXp(npc, NpcData.SKILL_BUILDING, placed * 5);
+            }
+            NpcFileStorage.save(activeServer, npc);
+            return "Shelter complete and verified at (" + origin.getX() + ", " + origin.getY() + ", "
+                + origin.getZ() + "): " + REQUIRED_BLOCKS + "-block template, placed " + placed
+                + " and reused " + alreadyPresent + " matching block(s). The build is saved for repair and protected from accidental mining.";
+        }
+
+        private java.util.List<net.minecraft.core.BlockPos> shelterPositions(
+                final net.minecraft.core.BlockPos origin) {
+            final java.util.List<net.minecraft.core.BlockPos> positions = new java.util.ArrayList<>(REQUIRED_BLOCKS);
+            for (int dx = 0; dx < WIDTH; dx++) {
+                for (int dz = 0; dz < WIDTH; dz++) {
+                    if (dx != 0 && dx != WIDTH - 1 && dz != 0 && dz != WIDTH - 1) {
+                        continue;
+                    }
+                    for (int dy = 0; dy < WALL_HEIGHT; dy++) {
+                        if (dz == 0 && dx == WIDTH / 2 && dy < 2) {
+                            continue;
+                        }
+                        positions.add(origin.offset(dx, dy, dz));
+                    }
+                }
+            }
+            for (int dx = 0; dx < WIDTH; dx++) {
+                for (int dz = 0; dz < WIDTH; dz++) {
+                    positions.add(origin.offset(dx, ROOF_Y, dz));
+                }
+            }
+            return positions;
+        }
+
+        private boolean hasFullCollision(final net.minecraft.world.level.Level level,
+                                         final net.minecraft.core.BlockPos pos,
+                                         final net.minecraft.world.level.block.state.BlockState state) {
+            final java.util.List<net.minecraft.world.phys.AABB> boxes =
+                state.getCollisionShape(level, pos).toAabbs();
+            if (boxes.size() != 1) {
+                return false;
+            }
+            final net.minecraft.world.phys.AABB box = boxes.get(0);
+            return box.minX == 0.0D && box.minY == 0.0D && box.minZ == 0.0D
+                && box.maxX == 1.0D && box.maxY == 1.0D && box.maxZ == 1.0D;
+        }
+
+        private int countBlockItems(final net.minecraft.world.level.block.Block block) {
+            int count = 0;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && stack.getItem() instanceof net.minecraft.world.item.BlockItem blockItem
+                        && blockItem.getBlock() == block) {
+                    count += stack.getCount();
+                }
+            }
+            return count;
+        }
+
+        private boolean consumeBlockItem(final net.minecraft.world.level.block.Block block) {
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (!stack.isEmpty() && stack.getItem() instanceof net.minecraft.world.item.BlockItem blockItem
+                        && blockItem.getBlock() == block) {
+                    stack.shrink(1);
+                    NpcData.setItem(npc, slot,
+                        stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -5452,12 +5775,16 @@ public final class NpcToolRegistry {
             if (state == null || state.gatherQueue.isEmpty()) {
                 return CompletableFuture.completedFuture("I have nothing queued to gather. Call gather again with a resource to queue up blocks.");
             }
+            final NpcBlueprint ownBlueprint = server == null
+                ? new NpcBlueprint()
+                : NpcBlueprint.load(server, npc.getUUID());
             net.minecraft.core.BlockPos next = state.gatherQueue.peekFirst();
             // Skip any queued blocks that are no longer there (e.g. already gone) OR that belong to
-            // another AI Player's territory (so gathering doesn't destroy someone else's build).
+            // another AI Player's territory or this NPC's recorded build.
             while (next != null
                     && (level.getBlockState(next).isAir()
-                        || NpcManager.getTerritoryOwner(level, next, npc.getUUID()) != null)) {
+                        || NpcManager.getTerritoryOwner(level, next, npc.getUUID()) != null
+                        || ownBlueprint.getBlock(next) != null)) {
                 state.gatherQueue.pollFirst();
                 next = state.gatherQueue.peekFirst();
             }
@@ -5478,7 +5805,7 @@ public final class NpcToolRegistry {
 
             final net.minecraft.world.level.block.state.BlockState nextState = level.getBlockState(next);
             equipMiningTool(nextState);
-            return NpcManager.beginMining(npc, next, true, displayName, radius + 2, 5);
+            return NpcManager.beginMining(npc, next, true, false, displayName, radius + 2, 5);
         }
 
         @Override
@@ -5626,7 +5953,8 @@ public final class NpcToolRegistry {
         public String description() {
             return "Mark your current plan step as done and move to the next one. Call this AFTER you "
                 + "have carried out the current step and checked it against your prediction. Returns the "
-                + "next step, or tells you the plan is complete.";
+                + "next step, or tells you the plan is complete. House/shelter construction steps are "
+                + "blocked until the complete recorded shelter template is verified at your saved home.";
         }
 
         @Override
@@ -5647,12 +5975,77 @@ public final class NpcToolRegistry {
                 return "Your plan is " + plan.status + ", not active. Use set_plan to start a new one.";
             }
             final String completedStep = plan.currentStepDescription();
+            if (completedStep == null) {
+                return "Your active plan has no remaining step to advance.";
+            }
+            if (requiresVerifiedShelter(plan, completedStep) && !homeShelterIsVerified()) {
+                return "Cannot advance this house/shelter construction step: the complete recorded shelter template "
+                    + "is not present at your saved home. Use build_shelter, then verify the result before advancing.";
+            }
             final String next = plan.advance();
             NpcPlan.save(server, npc.getUUID(), plan);
             if (next == null) {
                 return "Completed the final step (\"" + completedStep + "\"). Plan \"" + plan.goal + "\" is complete.";
             }
             return "Completed step \"" + completedStep + "\". Next step: " + next + " (" + plan.progressLine() + ").";
+        }
+
+        private boolean requiresVerifiedShelter(final NpcPlan plan, final String step) {
+            final String normalizedStep = step.toLowerCase(java.util.Locale.ROOT);
+            final String normalizedGoal = plan.goal.toLowerCase(java.util.Locale.ROOT);
+            final boolean houseGoal = normalizedGoal.contains("shelter") || normalizedGoal.contains("house")
+                || normalizedGoal.contains("build a home") || normalizedGoal.contains("construct a home");
+            final boolean houseStep = normalizedStep.contains("shelter") || normalizedStep.contains("house")
+                || normalizedStep.contains("build a home") || normalizedStep.contains("construct a home");
+            if (!houseGoal && !houseStep) {
+                return false;
+            }
+            if (normalizedStep.startsWith("gather ") || normalizedStep.startsWith("mine ")
+                    || normalizedStep.startsWith("collect ") || normalizedStep.startsWith("craft ")
+                    || normalizedStep.startsWith("find ") || normalizedStep.startsWith("choose ")
+                    || normalizedStep.startsWith("select ") || normalizedStep.startsWith("scout ")
+                    || normalizedStep.startsWith("explore ") || normalizedStep.startsWith("clear ")
+                    || normalizedStep.startsWith("prepare ")) {
+                return false;
+            }
+            return normalizedStep.contains("build") || normalizedStep.contains("construct")
+                || normalizedStep.contains("place") || normalizedStep.contains("lay ")
+                || normalizedStep.contains("raise ") || normalizedStep.contains("wall")
+                || normalizedStep.contains("roof") || normalizedStep.contains("seal")
+                || normalizedStep.contains("finish") || normalizedStep.contains("complete")
+                || normalizedStep.contains("repair");
+        }
+
+        private boolean homeShelterIsVerified() {
+            final net.minecraft.core.BlockPos home = NpcData.getHome(npc);
+            if (home == null) {
+                return false;
+            }
+            final net.minecraft.core.BlockPos origin = home.offset(-2, 0, -2);
+            final java.util.List<net.minecraft.core.BlockPos> targets =
+                new BuildShelterTool().shelterPositions(origin);
+            if (targets.size() != BuildShelterTool.REQUIRED_BLOCKS) {
+                return false;
+            }
+            final NpcBlueprint blueprint = NpcBlueprint.load(server, npc.getUUID());
+            String materialId = null;
+            for (final net.minecraft.core.BlockPos target : targets) {
+                final String expectedId = blueprint.getBlock(target);
+                if (expectedId == null || !npc.level().hasChunkAt(target)) {
+                    return false;
+                }
+                if (materialId == null) {
+                    materialId = expectedId;
+                } else if (!materialId.equals(expectedId)) {
+                    return false;
+                }
+                final net.minecraft.world.level.block.Block expectedBlock =
+                    NpcBlueprint.resolveBlock(expectedId);
+                if (expectedBlock == null || !npc.level().getBlockState(target).is(expectedBlock)) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

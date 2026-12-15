@@ -132,14 +132,16 @@ public final class NpcBlueprint {
         return new NpcBlueprint();
     }
 
-    /** Saves the NPC's blueprint to disk. */
-    public static void save(final MinecraftServer server, final UUID npcUuid, final NpcBlueprint blueprint) {
+    /** Saves the NPC's blueprint to disk, returning false if the write fails. */
+    public static boolean save(final MinecraftServer server, final UUID npcUuid, final NpcBlueprint blueprint) {
         try {
             final Path path = getBlueprintPath(server, npcUuid);
             Files.createDirectories(path.getParent());
             Files.writeString(path, GSON.toJson(blueprint.toJson()), StandardCharsets.UTF_8);
+            return true;
         } catch (final IOException e) {
             LOGGER.error("Failed to save blueprint for NPC {}", npcUuid, e);
+            return false;
         }
     }
 

@@ -92,7 +92,8 @@ slash commands. They include:
 - **Movement and survival:** `move`, `jump`, `eat`, `sleep`, `interact`, and
   other supported item/entity interactions.
 - **Gathering and making:** `find_resource`, `gather`, `mine_block`,
-  `place_block`, `craft`, `craft_table`, `smelt`, farming, and repair tools.
+  `place_block`, `build_shelter`, `craft`, `craft_table`, `smelt`, farming,
+  and repair tools.
 - **Plans and cooperation:** `set_goal`, `set_plan`, `get_plan`,
   `advance_plan`, `cancel_plan`, `group_project`, and `region`.
 - **Social and encounters:** `say`, `emote`, `give_drop`, `trade`, `animal`,
@@ -101,6 +102,13 @@ slash commands. They include:
 The tool list and its argument schemas are defined in `NpcToolRegistry`. The
 `explored_lattice` tool queries cells the NPCs have actually observed; it does
 not reveal unscanned terrain. `cave_explore` does not find routes or exits.
+For whole-house construction, `build_shelter` places and verifies a fixed 5x5
+template in one tool execution. It requires 71 stable full blocks, a flat dry
+site, and uses the natural ground as its floor. The blocks are saved in the
+NPC's repair blueprint and protected from accidental mining; explicit
+demolition removes the corresponding blueprint entry. `advance_plan` also
+checks the saved shelter before allowing a house/shelter construction step to
+be marked complete.
 
 ## Spectator HUD and lattice
 

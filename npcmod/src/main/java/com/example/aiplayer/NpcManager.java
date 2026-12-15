@@ -111,6 +111,7 @@ public final class NpcManager {
         private final net.minecraft.world.level.block.Block block;
         private final CompletableFuture<String> completion;
         private final boolean gathering;
+        private final boolean removeFromBlueprint;
         private final String displayName;
         private final int pickupRadius;
         private final int skillXp;
@@ -121,12 +122,14 @@ public final class NpcManager {
         private MiningJob(final net.minecraft.core.BlockPos target,
                           final net.minecraft.world.level.block.Block block,
                           final CompletableFuture<String> completion,
-                          final boolean gathering, final String displayName,
+                          final boolean gathering, final boolean removeFromBlueprint,
+                          final String displayName,
                           final int pickupRadius, final int skillXp, final int durationTicks) {
             this.target = target.immutable();
             this.block = block;
             this.completion = completion;
             this.gathering = gathering;
+            this.removeFromBlueprint = removeFromBlueprint;
             this.displayName = displayName;
             this.pickupRadius = pickupRadius;
             this.skillXp = skillXp;
@@ -873,7 +876,8 @@ public final class NpcManager {
 
     static CompletableFuture<String> beginMining(final Mannequin mannequin,
                                                   final net.minecraft.core.BlockPos target,
-                                                  final boolean gathering, final String displayName,
+                                                  final boolean gathering, final boolean demolishBlueprintBlock,
+                                                  final String displayName,
                                                   final int pickupRadius, final int skillXp) {
         final NpcState state = STATES.get(mannequin.getUUID());
         if (state == null) {
@@ -890,6 +894,19 @@ public final class NpcManager {
             return CompletableFuture.completedFuture("That block can't be mined.");
         }
 
+        boolean removeFromBlueprint = false;
+        if (mannequin.level().getServer() != null) {
+            final NpcBlueprint blueprint = NpcBlueprint.load(mannequin.level().getServer(), mannequin.getUUID());
+            if (blueprint.getBlock(target) != null) {
+                if (!demolishBlueprintBlock) {
+                    return CompletableFuture.completedFuture(
+                        "Blocked: that block belongs to your recorded build. Leave it intact or use repair if it is damaged. "
+                            + "Only explicitly demolish it when that is your intent.");
+                }
+                removeFromBlueprint = true;
+            }
+        }
+
         final net.minecraft.world.item.ItemStack tool = mannequin.getMainHandItem();
         final float toolSpeed = Math.max(0.1F, tool.getDestroySpeed(blockState));
         final float hardnessMultiplier = tool.isCorrectToolForDrops(blockState) ? 30.0F : 100.0F;
@@ -897,7 +914,7 @@ public final class NpcManager {
             (int) Math.ceil(hardness * hardnessMultiplier / toolSpeed)));
         final CompletableFuture<String> completion = new CompletableFuture<>();
         state.miningJob = new MiningJob(target, blockState.getBlock(), completion,
-            gathering, displayName, pickupRadius, skillXp, durationTicks);
+            gathering, removeFromBlueprint, displayName, pickupRadius, skillXp, durationTicks);
 
         mannequin.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
             Vec3.atCenterOf(target));
@@ -1285,6 +1302,12 @@ public final class NpcManager {
             finishMining(mannequin, state, level, job,
                 "Failed to mine the " + job.block.getName().getString() + ".");
             return;
+        }
+
+        if (job.removeFromBlueprint && level.getServer() != null) {
+            final NpcBlueprint blueprint = NpcBlueprint.load(level.getServer(), mannequin.getUUID());
+            blueprint.removeBlock(job.target);
+            NpcBlueprint.save(level.getServer(), mannequin.getUUID(), blueprint);
         }
 
         NpcData.addExhaustion(mannequin, 0.005F);
