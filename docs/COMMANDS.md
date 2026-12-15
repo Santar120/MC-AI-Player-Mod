@@ -107,7 +107,10 @@ not reveal unscanned terrain. `cave_explore` does not find routes or exits.
 The spectator HUD shows the latest task/context, state, actions, perception,
 and remembered lattice view. Arrow keys switch the right-hand panel between
 the latest perception, timestamped actions, the live walk grid, and the cached
-explored-lattice coordinates.
+explored-lattice coordinates. While spectating, the cursor is released and
+Minecraft's pause-on-lost-focus setting is temporarily disabled so the NPC
+continues running when you switch to another application. The original setting
+is restored when spectating stops.
 
 The live walk grid uses a dynamic symbol palette and represents the nearest
 visible walkable surface for each X/Z cell within 11 blocks vertically. It is

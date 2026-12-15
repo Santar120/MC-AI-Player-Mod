@@ -24,6 +24,7 @@ public final class NpcSpectatorOverlay {
     private static final Deque<TraceEvent> EVENTS = new ArrayDeque<>();
     private static boolean registered;
     private static boolean active;
+    private static Boolean previousPauseOnLostFocus;
     private static UUID npcId;
     private static String npcName = "";
     private static String state = "";
@@ -68,6 +69,10 @@ public final class NpcSpectatorOverlay {
             return;
         }
         if ("START".equals(type)) {
+            final Minecraft minecraft = Minecraft.getInstance();
+            if (!active && minecraft.options != null) {
+                previousPauseOnLostFocus = minecraft.options.pauseOnLostFocus;
+            }
             active = true;
             npcId = entityId;
             npcName = name;
@@ -77,7 +82,9 @@ public final class NpcSpectatorOverlay {
             observation = "";
             rightPage = 0;
             EVENTS.clear();
-            final Minecraft minecraft = Minecraft.getInstance();
+            if (minecraft.options != null) {
+                minecraft.options.pauseOnLostFocus = false;
+            }
             if (minecraft.player != null && minecraft.gui.screen() == null) {
                 releaseCursor(minecraft);
             }
@@ -118,6 +125,10 @@ public final class NpcSpectatorOverlay {
     }
 
     private static void clear() {
+        if (previousPauseOnLostFocus != null) {
+            Minecraft.getInstance().options.pauseOnLostFocus = previousPauseOnLostFocus;
+            previousPauseOnLostFocus = null;
+        }
         active = false;
         npcId = null;
         npcName = "";
