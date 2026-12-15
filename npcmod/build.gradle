@@ -5,6 +5,12 @@ plugins {
     id 'net.minecraftforge.gradle' version '[7.0.17,8)'
 }
 
+// SINGLE SOURCE OF TRUTH for the mod version. Bump this one number and everything else
+// (the jar name and mods.toml) follows automatically.
+//   MAJOR.MINOR.PATCH  (semantic versioning)
+//     MAJOR = big/breaking changes (new MC version, config format change)
+//     MINOR = new features, backwards-compatible (e.g. the default-spawn page)
+//     PATCH = bug fixes and small tweaks
 version = '1.0.0'
 group = 'com.example.aiplayer'
 
@@ -44,4 +50,16 @@ dependencies {
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
+}
+
+// Inject the project version into mods.toml so it stays in sync with `version` above.
+// The placeholder "${mod_version}" in src/main/resources/META-INF/mods.toml is replaced
+// with the current project version during resource processing. Capture the version at
+// configuration time (into a local) so it's safe under the Gradle configuration cache.
+def modVersion = project.version.toString()
+tasks.named('processResources') {
+    inputs.property('mod_version', modVersion)
+    filesMatching('META-INF/mods.toml') {
+        expand('mod_version': modVersion)
+    }
 }

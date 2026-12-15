@@ -1,7 +1,12 @@
 package com.example.aiplayer;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.server.MinecraftServer;
@@ -29,6 +34,9 @@ import org.slf4j.LoggerFactory;
  */
 public final class NpcManager {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcManager.class);
+    private static final net.minecraft.world.level.storage.LevelResource NPC_DIR =
+        new net.minecraft.world.level.storage.LevelResource("AI-player");
+    private static final String DEFAULT_SPAWN_MARKER = "default-spawns-created";
 
     public enum Behavior {
         IDLE,
@@ -62,9 +70,11 @@ public final class NpcManager {
         // ---- Smooth walking (set by the move tool, progressed by the tick handler) ----
         /** The block position the NPC is walking toward; null when not walking. */
         public Vec3 walkTarget;
+        /** Dry-ground waypoints used to route around water and solid obstacles on the way to walkTarget. */
+        public java.util.Deque<Vec3> walkWaterWaypoints = new java.util.ArrayDeque<>();
         /** Remaining walk steps toward the target. */
         public int walkStepsRemaining = 0;
-        /** Ticks since the last walk step (used to pace walking one step per few ticks). */
+        /** Ticks remaining before the next short point-to-point stride. */
         public int walkTickCounter = 0;
 
         // ---- Relationships / following ----
@@ -78,6 +88,50 @@ public final class NpcManager {
         // ---- Gather queue (queue up blocks, then mine them one at a time with animation) ----
         /** The queue of block positions the NPC is working through when gathering a resource. */
         public java.util.Deque<net.minecraft.core.BlockPos> gatherQueue = new java.util.ArrayDeque<>();
+        /** The active timed block-break animation, if any. */
+        public MiningJob miningJob;
+
+        // ---- Water safety (auto-swim, mod-side) ----
+        /** True while water-safety steering is controlling the NPC's movement. */
+        public boolean inWaterRescueActive = false;
+        /** The nearest dry-land block the NPC is swimming toward; recomputed periodically while swimming. */
+        public net.minecraft.core.BlockPos swimShoreTarget;
+        /** Whether the current explicit move command is allowed to cross water. */
+        public boolean walkThroughWater = false;
+        /** Stable material glyph assignments for the nearby perception grid. */
+        public final Map<net.minecraft.resources.Identifier, Character> gridMaterialSymbols =
+            new java.util.LinkedHashMap<>();
+        /** Consecutive perception snapshots in which a material has not been in the active palette. */
+        public final Map<net.minecraft.resources.Identifier, Integer> gridMaterialMisses =
+            new java.util.HashMap<>();
+    }
+
+    public static final class MiningJob {
+        private final net.minecraft.core.BlockPos target;
+        private final net.minecraft.world.level.block.Block block;
+        private final CompletableFuture<String> completion;
+        private final boolean gathering;
+        private final String displayName;
+        private final int pickupRadius;
+        private final int skillXp;
+        private final int durationTicks;
+        private int elapsedTicks;
+        private int lastStage = -1;
+
+        private MiningJob(final net.minecraft.core.BlockPos target,
+                          final net.minecraft.world.level.block.Block block,
+                          final CompletableFuture<String> completion,
+                          final boolean gathering, final String displayName,
+                          final int pickupRadius, final int skillXp, final int durationTicks) {
+            this.target = target.immutable();
+            this.block = block;
+            this.completion = completion;
+            this.gathering = gathering;
+            this.displayName = displayName;
+            this.pickupRadius = pickupRadius;
+            this.skillXp = skillXp;
+            this.durationTicks = durationTicks;
+        }
     }
 
     /** Number of chunks (radius) to force-load around each NPC. */
@@ -100,7 +154,16 @@ public final class NpcManager {
      * How many AI Players are currently running an LLM turn. Used to enforce the parallel_llm limit:
      * when this reaches the configured maximum, no new turns start until one finishes.
      */
-    private static final java.util.concurrent.atomic.AtomicInteger ACTIVE_LLM_TURNS = new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final Map<MinecraftServer, java.util.concurrent.atomic.AtomicInteger> ACTIVE_LLM_TURNS =
+        new ConcurrentHashMap<>();
+
+    /**
+     * Rotating pointer used to hand out autonomous turns fairly. Instead of always giving a turn to
+     * the first eligible NPC in world order (which starves the later ones — the same few NPCs kept
+     * running while others never got a turn), we collect all eligible NPCs and pick starting from
+     * this rotating index, so every NPC gets its turn in rotation.
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger TURN_ROTATION = new java.util.concurrent.atomic.AtomicInteger(0);
 
     /**
      * Recent chat messages heard by each NPC (keyed by NPC UUID), so the agent can see what nearby
@@ -128,7 +191,309 @@ public final class NpcManager {
         net.minecraftforge.event.ServerChatEvent.BUS.addListener(NpcManager::onServerChat);
         net.minecraftforge.event.level.BlockEvent.BreakEvent.BUS.addListener(NpcManager::onBlockBreak);
         net.minecraftforge.event.level.BlockEvent.EntityPlaceEvent.BUS.addListener(NpcManager::onBlockPlace);
+        net.minecraftforge.event.server.ServerStartedEvent.BUS.addListener(NpcManager::onServerStarted);
+        net.minecraftforge.event.server.ServerStoppingEvent.BUS.addListener(NpcManager::onServerStopping);
         NpcCommand.register(context);
+    }
+
+    private static void onServerStopping(final net.minecraftforge.event.server.ServerStoppingEvent event) {
+        final MinecraftServer server = event.getServer();
+        for (final NpcState state : STATES.values()) {
+            if (state.miningJob != null) {
+                state.miningJob.completion.complete("Mining canceled because the server is stopping.");
+            }
+        }
+        STATES.clear();
+        RECENT_CHAT.clear();
+        RECENT_OBSERVATIONS.clear();
+        NpcSpatialMemory.clear();
+        ACTIVE_LLM_TURNS.remove(server);
+        rescanTickCounter = 0;
+        configSynced = false;
+        if (lastServer == server) {
+            lastServer = null;
+        }
+    }
+
+    /**
+     * Spawns the configured default AI Players when a world starts. Only runs when
+     * {@code defaultSpawns.spawnCount} is greater than 0 and the world doesn't already contain any
+     * AI Players (so rejoining an existing world doesn't duplicate them). This lets players get a
+     * starting crew without typing spawn commands.
+     */
+    private static void onServerStarted(final net.minecraftforge.event.server.ServerStartedEvent event) {
+        final MinecraftServer server = event.getServer();
+        final int count = AIPlayerConfig.DEFAULT_SPAWN_COUNT.get();
+        if (count <= 0) {
+            return;
+        }
+
+        final Path npcDirectory = server.getWorldPath(NPC_DIR);
+        final Path spawnMarker = npcDirectory.resolve(DEFAULT_SPAWN_MARKER);
+        if (Files.exists(spawnMarker)) {
+            return;
+        }
+
+        final ServerLevel overworld = server.overworld();
+        if (overworld == null) {
+            return;
+        }
+
+        // ServerStarted can fire before existing entity chunks have loaded. Check both loaded
+        // entities and the per-NPC data files created when an NPC is spawned.
+        for (final ServerLevel level : server.getAllLevels()) {
+            for (final Entity entity : level.getAllEntities()) {
+                if (entity instanceof Mannequin mannequin && NpcData.isNpcEntity(mannequin)) {
+                    markDefaultSpawnsHandled(spawnMarker);
+                    return;
+                }
+            }
+        }
+        if (hasPersistedNpcData(npcDirectory)) {
+            markDefaultSpawnsHandled(spawnMarker);
+            return;
+        }
+
+        final net.minecraft.core.BlockPos spawn = overworld.getRespawnData().globalPos().pos();
+        final int safeY = overworld.getHeight(
+            net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, spawn.getX(), spawn.getZ());
+        final Vec3 base = new Vec3(spawn.getX() + 0.5, safeY, spawn.getZ() + 0.5);
+
+        final java.util.Random random = new java.util.Random();
+        int spawned = 0;
+        // Pre-computed distinct offsets (a spiral/grid) so no two NPCs land on the same tile. Using
+        // fixed integer offsets guarantees separation even after block-position rounding, which the
+        // old angle/radius formula could violate (two NPCs spawning on top of each other and fighting).
+        final int[][] offsets = {
+            {0, 0}, {3, 0}, {-3, 0}, {0, 3}, {0, -3}, {3, 3}, {-3, -3}, {3, -3}
+        };
+        for (int i = 0; i < count && i < 8; i++) {
+            // Place each NPC at a distinct offset from the spawn, on solid ground at that exact spot.
+            final int ox = offsets[i][0];
+            final int oz = offsets[i][1];
+            final int x = spawn.getX() + ox;
+            final int z = spawn.getZ() + oz;
+            final int y = overworld.getHeight(
+                net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, x, z);
+            final Vec3 position = new Vec3(x + 0.5, y, z + 0.5);
+
+            String name = AIPlayerConfig.spawnName(i);
+            ResolvableProfile profile = ResolvableProfile.createUnresolved(name);
+            if (AIPlayerConfig.spawnRandomName(i)) {
+                // Random name: try a real attested username via the Mojang API (online); fall back
+                // to the local word pool when offline or when the lookup fails.
+                final String realName = randomRealUsername(random);
+                if (realName != null) {
+                    name = realName;
+                    final java.util.Optional<com.mojang.authlib.GameProfile> lookedUp =
+                        server.services().profileResolver().fetchByName(realName);
+                    if (lookedUp.isPresent()) {
+                        profile = ResolvableProfile.createResolved(lookedUp.get());
+                    } else {
+                        profile = ResolvableProfile.createUnresolved(realName);
+                    }
+                } else {
+                    name = randomName(random);
+                }
+            }
+
+            // Face toward the world spawn point so the crew is oriented together.
+            final float yaw = (float) (Math.toDegrees(Math.atan2(-(spawn.getX() - position.x), -(spawn.getZ() - position.z))));
+            final Mannequin npc = spawnNpc(overworld, name, profile, position, yaw);
+            if (npc == null) {
+                continue;
+            }
+            NpcData.setPersonality(npc, NpcPersonality.TRUE_NEUTRAL);
+            NpcData.setGrow(npc, AIPlayerConfig.spawnGrow(i));
+            NpcFileStorage.save(server, npc);
+            spawned++;
+        }
+
+        if (spawned > 0) {
+            markDefaultSpawnsHandled(spawnMarker);
+            server.getPlayerList().broadcastSystemMessage(
+                net.minecraft.network.chat.Component.literal(
+                    "[AI Player] Spawned " + spawned + " default AI Player(s) in this world."), false);
+            LOGGER.info("[AI Player] Spawned {} default AI Player(s) at world start.", spawned);
+            // Kick off the group huddle: the crew plans together and divides labor before they all
+            // start acting, so they don't everyone do the same thing. Runs off the main thread.
+            // Can be disabled in the config.
+            if (AIPlayerConfig.GROUP_HUDDLE.get()) {
+                final java.util.List<Mannequin> crew = new java.util.ArrayList<>();
+                for (final Entity entity : overworld.getAllEntities()) {
+                    if (entity instanceof Mannequin m && STATES.containsKey(m.getUUID())) {
+                        crew.add(m);
+                    }
+                }
+
+                scheduleGroupHuddle(server, crew);
+            }
+        }
+    }
+
+    private static boolean hasPersistedNpcData(final Path npcDirectory) {
+        if (!Files.isDirectory(npcDirectory)) {
+            return false;
+        }
+        try (java.util.stream.Stream<Path> children = Files.list(npcDirectory)) {
+            return children.anyMatch(child -> Files.isDirectory(child)
+                && Files.isRegularFile(child.resolve("data.json")));
+        } catch (final IOException e) {
+            LOGGER.error("Failed to check saved AI Player data before default spawning in {}", npcDirectory, e);
+            return true;
+        }
+    }
+
+    private static void markDefaultSpawnsHandled(final Path marker) {
+        try {
+            Files.createDirectories(marker.getParent());
+            Files.writeString(marker, "handled\n", StandardCharsets.UTF_8);
+        } catch (final IOException e) {
+            LOGGER.error("Failed to save default-spawn marker at {}", marker, e);
+        }
+    }
+
+    /**
+     * Runs the group huddle off the main thread: a coordinator LLM call looks at the whole crew (their
+     * names and personalities) and assigns each one a role (builder, farmer, gatherer, fisher, etc.)
+     * so they divide labor instead of everyone doing the same thing. Each NPC's role is stored and
+     * its autonomous turns lean toward it (a soft suggestion, not a hard lock).
+     */
+    private static void scheduleGroupHuddle(final MinecraftServer server, final java.util.List<Mannequin> crew) {
+        if (crew.isEmpty()) {
+            return;
+        }
+        final NpcConfig config = NpcConfig.load(server);
+        if (!config.isConfigured()) {
+            return; // No LLM configured; skip the huddle.
+        }
+        net.minecraft.util.Util.backgroundExecutor().execute(() -> {
+            try {
+                runGroupHuddle(server, config, crew);
+            } catch (final Exception e) {
+                LOGGER.error("[AI Player] Group huddle failed", e);
+            }
+        });
+    }
+
+    /** The actual huddle: ask the LLM to assign each crew member a role, then store it. */
+    private static void runGroupHuddle(final MinecraftServer server, final NpcConfig config,
+                                       final java.util.List<Mannequin> crew) {
+        // Build a description of the crew for the coordinator prompt.
+        final StringBuilder crewDesc = new StringBuilder();
+        for (final Mannequin m : crew) {
+            final String name = m.getCustomName() != null ? m.getCustomName().getString() : "NPC";
+            final String personality = NpcPersonality.describe(NpcData.getPersonality(m));
+            crewDesc.append("- ").append(name).append(": ").append(personality).append("\n");
+        }
+
+        final com.google.gson.JsonObject systemMsg = new com.google.gson.JsonObject();
+        systemMsg.addProperty("role", "system");
+        systemMsg.addProperty("content",
+            "You are coordinating a group of Minecraft AI Players who just spawned together. Assign each "
+            + "of them a distinct role so they divide labor instead of all doing the same thing. Choose "
+            + "from roles like: builder, farmer, gatherer (wood/stone), fisher, miner, scout/explorer, "
+            + "defender, crafter. Match roles loosely to their personality. Respond with ONLY lines in "
+            + "the exact format 'NAME: role' (one per crew member, using their exact name), nothing else.");
+
+        final com.google.gson.JsonObject userMsg = new com.google.gson.JsonObject();
+        userMsg.addProperty("role", "user");
+        userMsg.addProperty("content", "Here is the crew:\n" + crewDesc);
+
+        final java.util.List<com.google.gson.JsonObject> messages = new java.util.ArrayList<>();
+        messages.add(systemMsg);
+        messages.add(userMsg);
+
+        final com.example.aiplayer.llm.LlmClient llm = new com.example.aiplayer.llm.LlmClient();
+        final com.example.aiplayer.llm.LlmClient.Completion completion;
+        try {
+            completion = llm.chatCompletion(
+                config.getBaseUrl(), config.getApiKey(), config.getModel(), messages, null,
+                config.getMaxTokens(), config.getRequestTimeoutSeconds());
+        } catch (final Exception e) {
+            LOGGER.error("[AI Player] Group huddle LLM call failed", e);
+            return;
+        }
+
+        if (completion == null || completion.text() == null) {
+            return;
+        }
+
+        // Parse the "NAME: role" lines and store each NPC's role.
+        for (final String line : completion.text().split("\n")) {
+            final String trimmed = line.trim();
+            final int colon = trimmed.indexOf(':');
+            if (colon <= 0) {
+                continue;
+            }
+            final String name = trimmed.substring(0, colon).trim();
+            final String role = trimmed.substring(colon + 1).trim();
+            if (name.isEmpty() || role.isEmpty()) {
+                continue;
+            }
+            for (final Mannequin m : crew) {
+                final String npcName = m.getCustomName() != null ? m.getCustomName().getString() : "";
+                if (npcName.equalsIgnoreCase(name)) {
+                    NpcData.setRole(m, role);
+                    if (server != null) {
+                        NpcFileStorage.save(server, m);
+                    }
+                    LOGGER.info("[AI Player] Huddle assigned role '{}' to {}.", role, name);
+                    break;
+                }
+            }
+        }
+
+        server.getPlayerList().broadcastSystemMessage(
+            net.minecraft.network.chat.Component.literal(
+                "[AI Player] The crew has planned together and divided roles. They'll now specialize."), false);
+    }
+
+    /**
+     * A pool of generic, username-style names for the "random name" feature. These are NOT tied to
+     * any real person (no impersonation) — they're invented single-word names that look like real
+     * Minecraft usernames. When online, the mod still tries to resolve the name through Mojang's
+     * profile API; if it doesn't resolve (most won't, since these are invented), the NPC falls back
+     * to a name-based skin. You can also type your own names in the config to use real skins.
+     */
+    private static final String[] USERNAME_POOL = {
+        "Aurix", "Bramble", "Cindral", "Duskrow", "Emberly", "Frostwind", "Galeforce", "Hollowmere",
+        "Ivorn", "Jadebrook", "Kestrel", "Larkspur", "Mistral", "Nimbus", "Onyxia", "Peregrine",
+        "Quillfeather", "Runekeeper", "Skyehollow", "Thistledown", "Umbral", "Vexmoon", "Wispwood",
+        "Xenith", "Yarrow", "Zephyrine", "Ashen", "Boulderby", "Cragmore", "Dewfall", "Eldergrove",
+        "Fernwhisker", "Glimmer", "Hearthstone", "Ironvale", "Jasper", "Kilnrock", "Lumenfield",
+        "Mossbank", "Nightbloom", "Oakenheart", "Pinecrest", "Quartzvale", "Ravenhollow", "Slatewick"
+    };
+
+    /**
+     * Draws a random username-style name from {@link #USERNAME_POOL}. Returns null only if the pool
+     * is empty (never, in practice) so the caller can fall back. The caller attempts a Mojang API
+     * lookup so an online NPC can still get a real skin if the name happens to resolve.
+     */
+    private static String randomRealUsername(final java.util.Random random) {
+        if (USERNAME_POOL.length == 0) {
+            return null;
+        }
+        return USERNAME_POOL[random.nextInt(USERNAME_POOL.length)];
+    }
+
+    /**
+     * Generates a random name that looks like a real Minecraft username: a single word (no spaces),
+     * only letters/digits/underscore, and at most 16 characters (Minecraft's username limit). Built
+     * from a fantasy-style word pool, optionally with a numeric suffix so names don't collide.
+     */
+    private static String randomName(final java.util.Random random) {
+        final String[] words = {"Aria", "Bram", "Cora", "Dorn", "Elara", "Finn", "Gwen", "Hale",
+            "Iris", "Joren", "Kira", "Leif", "Mira", "Nyx", "Orin", "Petra", "Quinn", "Rhea",
+            "Soren", "Tara", "Ulric", "Vera", "Wren", "Yara", "Zane", "Stone", "Vale", "Brook",
+            "Hollow", "Ridge", "Thorn", "Bloom", "Crag", "Grove", "Ash", "Reed", "Dell", "Fell"};
+        final String name = words[random.nextInt(words.length)];
+        // Occasionally append a number (like real usernames do) to reduce duplicate names.
+        if (random.nextInt(3) == 0) {
+            final String numbered = name + random.nextInt(100);
+            return numbered.length() > 16 ? numbered.substring(0, 16) : numbered;
+        }
+        return name.length() > 16 ? name.substring(0, 16) : name;
     }
 
     /**
@@ -236,9 +601,174 @@ public final class NpcManager {
         return RECENT_CHAT.getOrDefault(uuid, java.util.List.of());
     }
 
+    /**
+     * Delivers a message spoken by one NPC to the recent-chat windows of all OTHER nearby NPCs, so
+     * they can hear and respond to each other (not just to real players). The speaker is excluded so
+     * an NPC doesn't "hear itself talk". Range matches the player-chat hearing range (32 blocks).
+     */
+    public static void hearNpcSpeech(final Mannequin speaker, final String message) {
+        if (message == null || message.isEmpty() || speaker.level().getServer() == null) {
+            return;
+        }
+        final String speakerName = speaker.getCustomName() != null
+            ? speaker.getCustomName().getString() : "NPC";
+        final String entry = speakerName + ": " + message;
+
+        for (final UUID uuid : STATES.keySet()) {
+            if (uuid.equals(speaker.getUUID())) {
+                continue; // Don't let an NPC hear itself.
+            }
+            for (final ServerLevel level : speaker.level().getServer().getAllLevels()) {
+                final Entity entity = level.getEntity(uuid);
+                if (entity instanceof Mannequin && entity.distanceTo(speaker) < 32) {
+                    final java.util.List<String> chat =
+                        RECENT_CHAT.computeIfAbsent(uuid, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
+                    chat.add(entry);
+                    while (chat.size() > RECENT_CHAT_LIMIT) {
+                        chat.remove(0);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     /** Returns the recent observations an NPC has made of nearby player actions (most recent last). */
     public static java.util.List<String> getRecentObservations(final UUID uuid) {
         return RECENT_OBSERVATIONS.getOrDefault(uuid, java.util.List.of());
+    }
+
+    /**
+     * Radius (in blocks) around an NPC's home that other NPCs treat as protected territory. An NPC
+     * won't mine or place blocks inside another NPC's home radius, so they stop destroying each
+     * other's builds.
+     */
+    private static final int TERRITORY_RADIUS = 8;
+
+    /**
+     * Returns the name of the NPC that owns the given world position, or null if the position is
+     * unclaimed. A position is owned if it is (a) a block recorded in that NPC's blueprint (the
+     * structure it built), or (b) within {@link #TERRITORY_RADIUS} blocks of that NPC's home. The
+     * acting NPC (by UUID) is excluded so an NPC can always modify its own territory.
+     *
+     * <p>This is the "territory" mechanic that stops AI Players from tearing down each other's
+     * builds: mine_block and place_block consult this before acting.</p>
+     */
+    public static String getTerritoryOwner(final Level level, final net.minecraft.core.BlockPos pos,
+                                           final UUID actingUuid) {
+        if (level.getServer() == null) {
+            return null;
+        }
+        return getTerritoryOwner(level, pos, actingUuid, Region.load(level.getServer()));
+    }
+
+    /**
+     * Checks territory using a region snapshot supplied by a caller that checks multiple positions.
+     * This avoids re-reading the shared region file for every block in a batch operation.
+     */
+    public static String getTerritoryOwner(final Level level, final net.minecraft.core.BlockPos pos,
+                                           final UUID actingUuid, final Region regions) {
+        if (level.getServer() == null) {
+            return null;
+        }
+
+        // (0) Claimed regions: if this position is inside an ENGAGED region (one whose owner or a
+        // member is currently present), it's protected — outsiders can't build/mine here. Regions
+        // engage on presence and disengage when everyone leaves.
+        final String regionOwner = getEngagedRegionOwner(level.getServer(), pos, actingUuid, regions);
+        if (regionOwner != null) {
+            return regionOwner;
+        }
+
+        for (final UUID uuid : STATES.keySet()) {
+            if (uuid.equals(actingUuid)) {
+                continue; // An NPC's own territory is always fair game.
+            }
+            final Entity entity = findNpcEntity(level.getServer(), uuid);
+            if (!(entity instanceof Mannequin other)) {
+                continue;
+            }
+
+            // (a) Cheap check first: is this position within the other NPC's home radius? This reads
+            // an in-memory tag (no disk I/O), so it's fast and covers the common case.
+            final net.minecraft.core.BlockPos home = NpcData.getHome(other);
+            if (home != null && home.distManhattan(pos) <= TERRITORY_RADIUS) {
+                return npcDisplayName(other);
+            }
+
+            // (b) Otherwise, check the blueprint (this loads from disk, so only do it when the cheap
+            // home-radius check didn't already claim the position).
+            final NpcBlueprint blueprint = NpcBlueprint.load(level.getServer(), uuid);
+            if (blueprint != null && !blueprint.isEmpty() && blueprint.getBlock(pos) != null) {
+                return npcDisplayName(other);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns the owner name of a claimed REGION that contains the given position AND is currently
+     * "engaged" — meaning its owner or one of its members (an NPC or player) is physically present
+     * inside it. If nobody is present, the region is disengaged and returns null (so the area isn't
+     * protected when empty). The acting NPC's own region is never treated as blocking itself.
+     */
+    private static String getEngagedRegionOwner(final MinecraftServer server, final net.minecraft.core.BlockPos pos,
+                                                final UUID actingUuid, final Region region) {
+        for (final Region.Claim claim : region.claims) {
+            if (claim.members.contains(actingUuid)) {
+                continue;
+            }
+            if (!claim.contains(pos)) {
+                continue;
+            }
+            // Is the region engaged? Check if the owner or any member is present inside it.
+            if (isRegionEngaged(server, claim, actingUuid)) {
+                return claim.owner.isEmpty() ? "a claimed region" : claim.owner;
+            }
+            // Region exists but is disengaged (nobody home) — not protected right now.
+        }
+        return null;
+    }
+
+    /**
+     * Returns true if a region is "engaged": its owner or a member is physically present within the
+     * region's bounds. Checks both NPC members (tracked mannequins) and online players by name/UUID.
+     */
+    private static boolean isRegionEngaged(final MinecraftServer server, final Region.Claim claim, final UUID actingUuid) {
+        // Check NPC members.
+        for (final UUID member : claim.members) {
+            if (member.equals(actingUuid)) {
+                continue; // Don't count the acting NPC as "engaging" its own region against itself.
+            }
+            final Entity entity = findNpcEntity(server, member);
+            if (entity instanceof Mannequin npc && claim.contains(npc.blockPosition())) {
+                return true;
+            }
+        }
+        // Check online players (by UUID or by name matching the owner).
+        for (final net.minecraft.server.level.ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (claim.contains(player.blockPosition())) {
+                // A player present in the region engages it (their property/presence).
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Finds a tracked NPC entity by UUID across all levels, or null if not present. */
+    private static Entity findNpcEntity(final MinecraftServer server, final UUID uuid) {
+        for (final ServerLevel level : server.getAllLevels()) {
+            final Entity entity = level.getEntity(uuid);
+            if (entity instanceof Mannequin) {
+                return entity;
+            }
+        }
+        return null;
+    }
+
+    /** Returns an NPC's display name (its custom name), or "NPC" if unnamed. */
+    private static String npcDisplayName(final Mannequin npc) {
+        return npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
     }
 
     /** Clears the recent chat for an NPC (e.g. on removal). */
@@ -286,6 +816,7 @@ public final class NpcManager {
 
         // Clean up any orphaned state for this UUID before registering (defensive).
         STATES.remove(mannequin.getUUID());
+        NpcSpatialMemory.clear(mannequin.getUUID());
 
         final boolean added = level.addFreshEntity(mannequin);
         if (!added) {
@@ -294,6 +825,9 @@ public final class NpcManager {
 
         final NpcState state = new NpcState();
         state.anchor = position;
+        // Autonomy is on by default so a freshly spawned NPC starts acting immediately.
+        state.autonomous = true;
+        NpcData.setAutonomous(mannequin, true);
         STATES.put(mannequin.getUUID(), state);
 
         // Initialize player-like state: full hunger and a spawn point at the current location.
@@ -314,8 +848,8 @@ public final class NpcManager {
     }
 
     /**
-     * Gives a newly-spawned NPC a basic starter kit so it isn't at ground zero: a set of wooden
-     * tools and a few apples. Items are added to the NPC's persisted inventory.
+     * Gives a newly-spawned NPC a basic starter kit so it isn't at ground zero: wooden tools, a
+     * fishing rod, and a few apples. Items are added to the NPC's persisted inventory.
      */
     private static void giveStarterKit(final Mannequin mannequin) {
         final net.minecraft.world.item.Item[] starterItems = {
@@ -323,7 +857,8 @@ public final class NpcManager {
             net.minecraft.world.item.Items.WOODEN_PICKAXE,
             net.minecraft.world.item.Items.WOODEN_AXE,
             net.minecraft.world.item.Items.WOODEN_SHOVEL,
-            net.minecraft.world.item.Items.WOODEN_HOE
+            net.minecraft.world.item.Items.WOODEN_HOE,
+            net.minecraft.world.item.Items.FISHING_ROD
         };
         for (final net.minecraft.world.item.Item item : starterItems) {
             NpcData.addItem(mannequin, new ItemStack(item));
@@ -336,12 +871,117 @@ public final class NpcManager {
         return STATES.get(uuid);
     }
 
+    static CompletableFuture<String> beginMining(final Mannequin mannequin,
+                                                  final net.minecraft.core.BlockPos target,
+                                                  final boolean gathering, final String displayName,
+                                                  final int pickupRadius, final int skillXp) {
+        final NpcState state = STATES.get(mannequin.getUUID());
+        if (state == null) {
+            return CompletableFuture.completedFuture("I can't mine right now (no movement state).");
+        }
+        if (state.miningJob != null) {
+            return CompletableFuture.completedFuture("I'm already mining a block. Wait for that break to finish first.");
+        }
+
+        final net.minecraft.world.level.block.state.BlockState blockState =
+            mannequin.level().getBlockState(target);
+        final float hardness = blockState.getDestroySpeed(mannequin.level(), target);
+        if (blockState.isAir() || hardness < 0.0F) {
+            return CompletableFuture.completedFuture("That block can't be mined.");
+        }
+
+        final net.minecraft.world.item.ItemStack tool = mannequin.getMainHandItem();
+        final float toolSpeed = Math.max(0.1F, tool.getDestroySpeed(blockState));
+        final float hardnessMultiplier = tool.isCorrectToolForDrops(blockState) ? 30.0F : 100.0F;
+        final int durationTicks = Math.max(8, Math.min(80,
+            (int) Math.ceil(hardness * hardnessMultiplier / toolSpeed)));
+        final CompletableFuture<String> completion = new CompletableFuture<>();
+        state.miningJob = new MiningJob(target, blockState.getBlock(), completion,
+            gathering, displayName, pickupRadius, skillXp, durationTicks);
+
+        mannequin.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
+            Vec3.atCenterOf(target));
+        mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+            net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+        if (mannequin.level() instanceof ServerLevel level) {
+            level.destroyBlockProgress(mannequin.getId(), target, 0);
+            com.example.aiplayer.network.NpcTracePacket.publish(level.getServer(), mannequin.getUUID(),
+                mannequin.getName().getString(), "MINING START",
+                "Breaking " + blockState.getBlock().getName().getString() + " at " + target.toShortString()
+                    + " (" + durationTicks + " ticks).");
+        }
+        return completion;
+    }
+
+    /**
+     * Moves one matching item from the NPC's custom inventory into its main hand. If the hand is
+     * occupied, that item is returned to the freed inventory slot (or another empty slot) first.
+     */
+    public static boolean equipActionItem(final Mannequin mannequin,
+                                          final java.util.function.Predicate<ItemStack> matches) {
+        final ItemStack held = mannequin.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND);
+        if (!held.isEmpty() && matches.test(held)) {
+            return true;
+        }
+
+        int toolSlot = -1;
+        for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+            if (matches.test(NpcData.getItem(mannequin, slot))) {
+                toolSlot = slot;
+                break;
+            }
+        }
+        if (toolSlot < 0) {
+            return false;
+        }
+
+        final ItemStack inventoryStack = NpcData.getItem(mannequin, toolSlot);
+        int returnSlot = -1;
+        if (!held.isEmpty()) {
+            if (inventoryStack.getCount() == 1) {
+                returnSlot = toolSlot;
+            } else {
+                for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                    if (slot != toolSlot && NpcData.getItem(mannequin, slot).isEmpty()) {
+                        returnSlot = slot;
+                        break;
+                    }
+                }
+                if (returnSlot < 0) {
+                    return false;
+                }
+            }
+        }
+
+        final ItemStack equipped = inventoryStack.copyWithCount(1);
+        inventoryStack.shrink(1);
+        NpcData.setItem(mannequin, toolSlot,
+            inventoryStack.isEmpty() ? ItemStack.EMPTY : inventoryStack);
+        if (!held.isEmpty()) {
+            NpcData.setItem(mannequin, returnSlot, held.copy());
+        }
+        mannequin.setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, equipped);
+        if (mannequin.level().getServer() != null) {
+            NpcFileStorage.save(mannequin.level().getServer(), mannequin);
+        }
+        return true;
+    }
+
+    public static boolean itemPathEndsWith(final ItemStack stack, final String suffix) {
+        return !stack.isEmpty()
+            && net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath().endsWith(suffix);
+    }
+
     public static java.util.Set<UUID> trackedUuids() {
         return java.util.Set.copyOf(STATES.keySet());
     }
 
     public static void removeNpc(final UUID uuid) {
-        STATES.remove(uuid);
+        final NpcState state = STATES.remove(uuid);
+        NpcSpatialMemory.clear(uuid);
+        if (state != null && state.miningJob != null) {
+            state.miningJob.completion.complete("Mining canceled because the AI Player was removed.");
+        }
     }
 
     /**
@@ -379,11 +1019,14 @@ public final class NpcManager {
 
     /** Removes all tracked NPC state whose entity is no longer present in any loaded level. */
     public static void pruneOrphanedState(final net.minecraft.server.MinecraftServer server) {
-        STATES.keySet().removeIf(uuid -> {
+        STATES.entrySet().removeIf(entry -> {
             for (final ServerLevel level : server.getAllLevels()) {
-                if (level.getEntity(uuid) != null) {
+                if (level.getEntity(entry.getKey()) != null) {
                     return false;
                 }
+            }
+            if (entry.getValue().miningJob != null) {
+                entry.getValue().miningJob.completion.complete("Mining canceled because the AI Player is no longer present.");
             }
             return true;
         });
@@ -450,6 +1093,16 @@ public final class NpcManager {
 
     @SubscribeEvent
     static void onServerTick(final TickEvent.ServerTickEvent.Pre event) {
+        if (lastServer != event.server()) {
+            if (lastServer != null) {
+                ACTIVE_LLM_TURNS.remove(lastServer);
+            }
+            STATES.clear();
+            RECENT_CHAT.clear();
+            RECENT_OBSERVATIONS.clear();
+            configSynced = false;
+            rescanTickCounter = RESCAN_INTERVAL - 1;
+        }
         lastServer = event.server();
         // On the first server tick, sync the in-game GUI config (Forge config) into the runtime
         // NpcConfig JSON, so whatever the user set in the mod settings screen is what the mod uses.
@@ -488,18 +1141,30 @@ public final class NpcManager {
                 tickSurvival(mannequin, state, level, hardcore);
 
                 state.tick++;
-                // Progress any in-progress smooth walk (set by the move tool) one step per few ticks,
-                // so the NPC visibly strides instead of snapping in a single tick.
-                tickSmoothWalk(mannequin, state);
-                // Relationships: follow friends, and defend against enemies/attacks.
+                tickMining(mannequin, state, level);
+                // Water safety runs independently of the LLM and temporarily owns movement while
+                // the NPC is in water, unless it has an explicit through-water destination.
+                tickWaterSafety(mannequin, state, level);
+                // Relationships: follow friends, and defend against enemies/attacks. Always runs —
+                // defending yourself works in water too.
                 tickRelationships(mannequin, state, level);
-                // Auto bed-seeking: at night (or when tired), walk to a nearby bed and sleep.
-                tickBedSeeking(mannequin, state, level);
-                switch (state.behavior) {
-                    case JUMP_IN_CIRCLES -> tickJumpInCircles(mannequin, state);
-                    case WANDER -> tickWander(mannequin, state);
-                    case FOLLOW -> tickFollow(mannequin, state, level);
-                    default -> {}
+                // Give an explicit smooth-walk route exclusive movement control. Bed-seeking and
+                // ambient behaviors must not overwrite its direction or carry it past the target.
+                if (!state.inWaterRescueActive && state.miningJob == null) {
+                    if (state.walkTarget != null) {
+                        tickPointToPointWalk(mannequin, state);
+                    } else {
+                        // Auto bed-seeking: at night (or when tired), walk to a nearby bed and sleep.
+                        tickBedSeeking(mannequin, state, level);
+                        if (!state.autonomous && state.sleepTarget == null && !mannequin.isSleeping()) {
+                            switch (state.behavior) {
+                                case JUMP_IN_CIRCLES -> tickJumpInCircles(mannequin, state);
+                                case WANDER -> tickWander(mannequin, state);
+                                case FOLLOW -> tickFollow(mannequin, state, level);
+                                default -> {}
+                            }
+                        }
+                    }
                 }
             }
 
@@ -515,6 +1180,7 @@ public final class NpcManager {
     private static void tickSurvival(final Mannequin mannequin, final NpcState state, final ServerLevel level, final boolean hardcore) {
         // Handle death -> respawn (non-hardcore only).
         if (mannequin.isDeadOrDying()) {
+            com.example.aiplayer.network.NpcTracePacket.stopSpectatorsOf(level.getServer(), mannequin.getUUID());
             if (!hardcore) {
                 respawnNpc(mannequin, state, level);
             }
@@ -585,6 +1251,99 @@ public final class NpcManager {
         if (state.tick % 100 == 0 && level.getServer() != null) {
             NpcFileStorage.save(level.getServer(), mannequin);
         }
+    }
+
+    private static void tickMining(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        final MiningJob job = state.miningJob;
+        if (job == null) {
+            return;
+        }
+        if (!mannequin.isAlive() || level.getBlockState(job.target).getBlock() != job.block
+                || mannequin.getEyePosition().distanceTo(Vec3.atCenterOf(job.target)) > 6.0D) {
+            finishMining(mannequin, state, level, job, "Mining canceled: the target block is no longer available.");
+            return;
+        }
+
+        mannequin.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
+            Vec3.atCenterOf(job.target));
+        job.elapsedTicks++;
+        if (job.elapsedTicks % 6 == 0) {
+            mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+        }
+        final int stage = Math.min(9, job.elapsedTicks * 10 / job.durationTicks);
+        if (stage != job.lastStage) {
+            level.destroyBlockProgress(mannequin.getId(), job.target, stage);
+            job.lastStage = stage;
+        }
+        if (job.elapsedTicks < job.durationTicks) {
+            return;
+        }
+
+        level.destroyBlockProgress(mannequin.getId(), job.target, -1);
+        if (!level.destroyBlock(job.target, true, mannequin, 0)) {
+            finishMining(mannequin, state, level, job,
+                "Failed to mine the " + job.block.getName().getString() + ".");
+            return;
+        }
+
+        NpcData.addExhaustion(mannequin, 0.005F);
+        final int collected = collectMiningDrops(mannequin, level, job.pickupRadius);
+        NpcData.addSkillXp(mannequin, NpcData.SKILL_MINING, job.skillXp);
+        if (level.getServer() != null) {
+            NpcFileStorage.save(level.getServer(), mannequin);
+        }
+
+        final String result;
+        if (job.gathering) {
+            state.gatherQueue.removeFirstOccurrence(job.target);
+            final int remaining = state.gatherQueue.size();
+            result = "Mined the " + job.block.getName().getString() + " and collected " + collected
+                + " item stack(s)." + (remaining > 0
+                    ? " (" + remaining + " more " + job.displayName + " block(s) queued; call gather again to keep mining.)"
+                    : " (queue complete.)");
+        } else {
+            result = "Mined the " + job.block.getName().getString() + " and collected "
+                + collected + " item stack(s).";
+        }
+        finishMining(mannequin, state, level, job, result);
+    }
+
+    private static int collectMiningDrops(final Mannequin mannequin, final ServerLevel level,
+                                          final int pickupRadius) {
+        final net.minecraft.world.phys.AABB area =
+            mannequin.getBoundingBox().inflate(pickupRadius, pickupRadius, pickupRadius);
+        int collected = 0;
+        for (final ItemEntity itemEntity :
+                level.getEntitiesOfClass(ItemEntity.class, area, entity -> !entity.isRemoved())) {
+            final ItemStack stack = itemEntity.getItem();
+            if (stack.isEmpty()) {
+                continue;
+            }
+            final int leftover = NpcData.addItem(mannequin, stack);
+            if (leftover <= 0) {
+                itemEntity.discard();
+                collected++;
+            } else if (leftover < stack.getCount()) {
+                itemEntity.setItem(stack.copyWithCount(leftover));
+                collected++;
+            }
+        }
+        return collected;
+    }
+
+    private static void finishMining(final Mannequin mannequin, final NpcState state,
+                                     final ServerLevel level, final MiningJob job, final String result) {
+        level.destroyBlockProgress(mannequin.getId(), job.target, -1);
+        if (job.gathering) {
+            state.gatherQueue.removeFirstOccurrence(job.target);
+        }
+        if (state.miningJob == job) {
+            state.miningJob = null;
+        }
+        com.example.aiplayer.network.NpcTracePacket.publish(level.getServer(), mannequin.getUUID(),
+            mannequin.getName().getString(), "MINING RESULT", result);
+        job.completion.complete(result);
     }
 
     /**
@@ -703,6 +1462,7 @@ public final class NpcManager {
         // Remove the dead entity.
         deadNpc.discard();
         STATES.remove(deadNpc.getUUID());
+        NpcSpatialMemory.clear(deadNpc.getUUID());
 
         // Spawn a fresh NPC at the respawn point.
         final Mannequin revived = new Mannequin(EntityTypes.MANNEQUIN, level);
@@ -727,7 +1487,8 @@ public final class NpcManager {
             newState.behavior = state.behavior;
             newState.radius = state.radius;
             newState.jumping = state.jumping;
-            newState.anchor = Vec3.atBottomCenterOf(respawnPos);
+            // Carry over the autonomy flag so a respawned NPC keeps its enabled/disabled state.
+            newState.autonomous = NpcData.getAutonomous(revived);
             STATES.put(revived.getUUID(), newState);
             loadChunksForNpc(level, revived);
 
@@ -752,12 +1513,14 @@ public final class NpcManager {
         final double dx = targetX - mannequin.getX();
         final double dz = targetZ - mannequin.getZ();
         final double dist = Math.sqrt(dx * dx + dz * dz);
-        if (dist > 0.01D) {
+        if (dist > 0.01D && !wouldMoveIntoWater(mannequin, dx, dz)) {
             final double speed = 0.25D;
             mannequin.setDeltaMovement(dx / dist * speed, mannequin.getDeltaMovement().y, dz / dist * speed);
             mannequin.setYRot((float) (Math.toDegrees(Math.atan2(-dx, dz))));
             mannequin.setYBodyRot(mannequin.getYRot());
             mannequin.setXRot(0.0F);
+        } else if (dist > 0.01D) {
+            mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
         }
 
         if (state.jumping && mannequin.onGround()) {
@@ -770,9 +1533,17 @@ public final class NpcManager {
     private static void tickWander(final Mannequin mannequin, final NpcState state) {
         if (mannequin.onGround() && state.tick % 40 == 0 && mannequin.getRandom().nextInt(3) == 0) {
             final float yaw = mannequin.getRandom().nextFloat() * 360.0F;
-            mannequin.setDeltaMovement(-Math.sin(Math.toRadians(yaw)) * 0.2D, 0.0D, Math.cos(Math.toRadians(yaw)) * 0.2D);
+            final double dx = -Math.sin(Math.toRadians(yaw)) * 0.2D;
+            final double dz = Math.cos(Math.toRadians(yaw)) * 0.2D;
+            if (!wouldMoveIntoWater(mannequin, dx, dz)) {
+                mannequin.setDeltaMovement(dx, 0.0D, dz);
+            }
             mannequin.setYRot(yaw);
             mannequin.setYBodyRot(yaw);
+        }
+        final Vec3 movement = mannequin.getDeltaMovement();
+        if (wouldMoveIntoWater(mannequin, movement.x, movement.z)) {
+            mannequin.setDeltaMovement(0.0D, movement.y, 0.0D);
         }
         mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
         // Walking adds a small amount of exhaustion (vanilla walking on the ground is free, but this
@@ -781,47 +1552,397 @@ public final class NpcManager {
     }
 
     /**
-     * Progresses an in-progress smooth walk (set by the move tool) one step every few ticks, so the
-     * NPC visibly strides toward its target instead of snapping there in a single tick. Each step
-     * nudges the NPC toward the target using physics movement (so it collides with terrain and falls
-     * if there's no ground), and the walk ends when the steps run out or the NPC reaches the target.
+     * Progresses an in-progress route in short, collision-checked strides. Horizontal velocity is
+     * cleared between strides so the mannequin stops cleanly rather than gliding past the target.
      */
-    private static void tickSmoothWalk(final Mannequin mannequin, final NpcState state) {
+    private static void tickPointToPointWalk(final Mannequin mannequin, final NpcState state) {
         if (state.walkTarget == null) {
+            final Vec3 velocity = mannequin.getDeltaMovement();
+            mannequin.setDeltaMovement(0.0D, velocity.y, 0.0D);
             return;
         }
 
-        // Aim toward the target.
-        final double dx = state.walkTarget.x - mannequin.getX();
-        final double dz = state.walkTarget.z - mannequin.getZ();
+        final Vec3 stepTarget = state.walkWaterWaypoints.isEmpty()
+            ? state.walkTarget
+            : state.walkWaterWaypoints.peekFirst();
+        final double dx = stepTarget.x - mannequin.getX();
+        final double dz = stepTarget.z - mannequin.getZ();
         final double dist = Math.sqrt(dx * dx + dz * dz);
         if (dist < 0.3) {
+            if (!state.walkWaterWaypoints.isEmpty()) {
+                state.walkWaterWaypoints.removeFirst();
+                mannequin.setPos(stepTarget.x, mannequin.getY(), stepTarget.z);
+                mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
+                return;
+            }
             // Reached the target: stop walking.
+            mannequin.setPos(state.walkTarget.x, mannequin.getY(), state.walkTarget.z);
             state.walkTarget = null;
             state.walkStepsRemaining = 0;
+            state.walkThroughWater = false;
+            mannequin.setDeltaMovement(0.0D, 0.0D, 0.0D);
+            recordWalkOutcome(mannequin, "Reached the requested destination.", stepTarget);
+            return;
+        }
+
+        if (state.walkTickCounter > 0) {
+            state.walkTickCounter--;
+            return;
+        }
+
+        if (!state.walkThroughWater && wouldMoveIntoWater(mannequin, dx, dz)) {
+            final java.util.List<Vec3> route = findDryRoute(mannequin, state.walkTarget);
+            if (route == null) {
+                recordWalkOutcome(mannequin, "Stopped because no dry route was available.", state.walkTarget);
+                state.walkTarget = null;
+                state.walkWaterWaypoints.clear();
+                state.walkStepsRemaining = 0;
+                state.walkThroughWater = false;
+                mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
+                return;
+            }
+            state.walkWaterWaypoints.clear();
+            state.walkWaterWaypoints.addAll(route);
+            state.walkStepsRemaining = Math.max(state.walkStepsRemaining, route.size() * 4 + 20);
             mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
             return;
         }
 
-        // Set a STEADY walking velocity toward the target (not an impulse added on top of existing
-        // movement). The NPC's normal physics then carries it smoothly each tick — this is what makes
-        // the walk look like walking instead of a series of shoves. We re-aim every tick so it tracks
-        // the target, and face the direction of travel.
-        final double speed = 0.25; // blocks per tick (a natural walking pace)
-        mannequin.setDeltaMovement((dx / dist) * speed, mannequin.getDeltaMovement().y, (dz / dist) * speed);
+        final double directionX = dx / dist;
+        final double directionZ = dz / dist;
+        if (canAutoJumpObstacle(mannequin, directionX, directionZ)) {
+            mannequin.jumpFromGround();
+        }
+
+        final double stepDistance = Math.min(0.25D, dist);
+        final double verticalVelocity = mannequin.getDeltaMovement().y;
+        mannequin.setDeltaMovement(0.0D, verticalVelocity, 0.0D);
+        mannequin.move(MoverType.SELF,
+            new Vec3(directionX * stepDistance, 0.0D, directionZ * stepDistance));
+        mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
+        // Leave one tick between short strides instead of maintaining continuous horizontal velocity.
+        state.walkTickCounter = 1;
         final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
         mannequin.setYRot(yaw);
         mannequin.setYBodyRot(yaw);
         mannequin.setYHeadRot(yaw);
 
-        // Safety cap: stop after the walk budget is exhausted (in case the NPC gets stuck and can't
-        // reach the target). Apply a little exhaustion for the effort.
+        // Safety cap is measured in attempted strides, so an obstructed target cannot loop forever.
         state.walkStepsRemaining--;
         NpcData.addExhaustion(mannequin, 0.005F);
         if (state.walkStepsRemaining <= 0) {
+            recordWalkOutcome(mannequin, "Stopped because the movement step budget expired before arrival.",
+                state.walkTarget);
             state.walkTarget = null;
+            state.walkWaterWaypoints.clear();
+            state.walkThroughWater = false;
             mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
         }
+    }
+
+    private static void recordWalkOutcome(final Mannequin mannequin, final String result, final Vec3 target) {
+        final MinecraftServer server = mannequin.level().getServer();
+        if (server == null) {
+            return;
+        }
+        final Vec3 position = mannequin.position();
+        NpcSession.append(server, mannequin.getUUID(), new NpcSession(NpcSession.ROLE_SYSTEM,
+            "[MOVEMENT RESULT] " + result + " Target=(" + target.x + ", " + target.y + ", " + target.z
+                + "), actual position=(" + position.x + ", " + position.y + ", " + position.z + ")."));
+    }
+
+    private static boolean canAutoJumpObstacle(final Mannequin mannequin, final double directionX, final double directionZ) {
+        if (!mannequin.onGround() || mannequin.isInWater()) {
+            return false;
+        }
+        final net.minecraft.world.level.Level level = mannequin.level();
+        final net.minecraft.world.phys.AABB bounds = mannequin.getBoundingBox();
+        final double probeDistance = Math.max(0.35D, mannequin.getBbWidth() * 0.5D + 0.15D);
+        final net.minecraft.world.phys.AABB forwardBounds =
+            bounds.move(directionX * probeDistance, 0.0D, directionZ * probeDistance);
+        if (level.noBlockCollision(mannequin, forwardBounds)) {
+            return false;
+        }
+
+        // Only hop when the full body can clear the obstacle by one block; this avoids repeatedly
+        // jumping into ceilings or taller walls.
+        final net.minecraft.world.phys.AABB raisedBounds =
+            bounds.move(directionX * probeDistance, 1.01D, directionZ * probeDistance);
+        return level.noBlockCollision(mannequin, raisedBounds);
+    }
+
+    static boolean pathCrossesWater(final Mannequin mannequin, final Vec3 target) {
+        final double dx = target.x - mannequin.getX();
+        final double dz = target.z - mannequin.getZ();
+        final int samples = Math.max(1, (int) Math.ceil(Math.max(Math.abs(dx), Math.abs(dz)) * 4.0D));
+        for (int i = 1; i <= samples; i++) {
+            final double progress = (double) i / samples;
+            final net.minecraft.core.BlockPos pos = net.minecraft.core.BlockPos.containing(
+                mannequin.getX() + dx * progress,
+                mannequin.getY(),
+                mannequin.getZ() + dz * progress);
+            if (mannequin.level().getFluidState(pos).is(net.minecraft.world.level.material.Fluids.WATER)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean pathCrossesBlockCollision(final Mannequin mannequin, final Vec3 target) {
+        final double dx = target.x - mannequin.getX();
+        final double dz = target.z - mannequin.getZ();
+        final double distance = Math.sqrt(dx * dx + dz * dz);
+        final int samples = Math.max(1, (int) Math.ceil(distance * 4.0D));
+        final net.minecraft.world.phys.AABB bounds = mannequin.getBoundingBox();
+        final net.minecraft.world.level.Level level = mannequin.level();
+        for (int i = 1; i <= samples; i++) {
+            final double progress = (double) i / samples;
+            if (!level.noBlockCollision(mannequin, bounds.move(dx * progress, 0.0D, dz * progress))) {
+                if (!level.noBlockCollision(mannequin, bounds.move(dx * progress, 1.01D, dz * progress))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static java.util.List<Vec3> findDryRoute(final Mannequin mannequin, final Vec3 target) {
+        final net.minecraft.core.BlockPos start = mannequin.blockPosition();
+        final net.minecraft.core.BlockPos goal = net.minecraft.core.BlockPos.containing(target.x, start.getY(), target.z);
+        final int margin = 16;
+        final int minX = Math.min(start.getX(), goal.getX()) - margin;
+        final int minZ = Math.min(start.getZ(), goal.getZ()) - margin;
+        final int width = Math.abs(start.getX() - goal.getX()) + margin * 2 + 1;
+        final int height = Math.abs(start.getZ() - goal.getZ()) + margin * 2 + 1;
+        final int cellCount = width * height;
+        final int startIndex = (start.getZ() - minZ) * width + start.getX() - minX;
+        final int goalIndex = (goal.getZ() - minZ) * width + goal.getX() - minX;
+        final int[] previous = new int[cellCount];
+        java.util.Arrays.fill(previous, -2);
+        final int[] queue = new int[cellCount];
+        int queueEnd = 0;
+        queue[queueEnd++] = startIndex;
+        previous[startIndex] = -1;
+
+        final int[] offsetX = {1, -1, 0, 0};
+        final int[] offsetZ = {0, 0, 1, -1};
+        final net.minecraft.world.level.Level level = mannequin.level();
+        for (int queueStart = 0; queueStart < queueEnd && previous[goalIndex] == -2; queueStart++) {
+            final int current = queue[queueStart];
+            final int x = minX + current % width;
+            final int z = minZ + current / width;
+            for (int i = 0; i < offsetX.length; i++) {
+                final int nextX = x + offsetX[i];
+                final int nextZ = z + offsetZ[i];
+                if (nextX < minX || nextX >= minX + width || nextZ < minZ || nextZ >= minZ + height) {
+                    continue;
+                }
+                final int next = (nextZ - minZ) * width + nextX - minX;
+                if (previous[next] != -2 || !isDryWalkableBlock(level,
+                        new net.minecraft.core.BlockPos(nextX, start.getY(), nextZ))) {
+                    continue;
+                }
+                previous[next] = current;
+                queue[queueEnd++] = next;
+            }
+        }
+        if (previous[goalIndex] == -2) {
+            return null;
+        }
+
+        final java.util.List<Vec3> reversed = new java.util.ArrayList<>();
+        for (int current = goalIndex; current != startIndex; current = previous[current]) {
+            final int x = minX + current % width;
+            final int z = minZ + current / width;
+            reversed.add(Vec3.atCenterOf(new net.minecraft.core.BlockPos(x, start.getY(), z)));
+        }
+        java.util.Collections.reverse(reversed);
+        return reversed;
+    }
+
+    private static boolean isDryWalkableBlock(final net.minecraft.world.level.Level level,
+            final net.minecraft.core.BlockPos pos) {
+        if (level.getFluidState(pos).is(net.minecraft.tags.FluidTags.WATER)
+                || level.getFluidState(pos).is(net.minecraft.tags.FluidTags.LAVA)) {
+            return false;
+        }
+        final net.minecraft.world.level.block.state.BlockState feet = level.getBlockState(pos);
+        final net.minecraft.world.level.block.state.BlockState head = level.getBlockState(pos.above());
+        final net.minecraft.world.level.block.state.BlockState ground = level.getBlockState(pos.below());
+        return feet.getCollisionShape(level, pos).isEmpty()
+            && head.getCollisionShape(level, pos.above()).isEmpty()
+            && !ground.getCollisionShape(level, pos.below()).isEmpty();
+    }
+
+    static boolean wouldMoveIntoWater(final Mannequin mannequin, final double dx, final double dz) {
+        final double distance = Math.sqrt(dx * dx + dz * dz);
+        if (distance < 1.0E-6) {
+            return false;
+        }
+        final double checkDistance = Math.max(0.4D, mannequin.getBbWidth() * 0.5D + 0.1D);
+        final net.minecraft.core.BlockPos next = net.minecraft.core.BlockPos.containing(
+            mannequin.getX() + dx / distance * checkDistance,
+            mannequin.getY(),
+            mannequin.getZ() + dz / distance * checkDistance);
+        return mannequin.level().getFluidState(next).is(net.minecraft.world.level.material.Fluids.WATER);
+    }
+
+    /**
+     * Water safety is mod-side and does not rely on the model deciding to swim. It keeps the NPC
+     * afloat and steers toward a clear, supported standing position whenever it contacts water,
+     * except when the NPC has an explicit through-water destination.
+     */
+    private static void tickWaterSafety(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        final boolean wasInWater = state.inWaterRescueActive;
+        final net.minecraft.core.BlockPos feet = mannequin.blockPosition();
+        final boolean feetInWater = level.getFluidState(feet).is(net.minecraft.tags.FluidTags.WATER);
+        final boolean aboveInWater = level.getFluidState(feet.above()).is(net.minecraft.tags.FluidTags.WATER);
+        final boolean inWater = mannequin.isInWater() || feetInWater || aboveInWater;
+        state.inWaterRescueActive = inWater;
+        final boolean explicitCrossing = state.walkThroughWater && state.walkTarget != null;
+
+        if (!inWater) {
+            if (wasInWater) {
+                if (mannequin.getPose() == net.minecraft.world.entity.Pose.SWIMMING) {
+                    mannequin.setPose(net.minecraft.world.entity.Pose.STANDING);
+                }
+                state.swimShoreTarget = null;
+                mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
+            }
+            return;
+        }
+
+        if (!explicitCrossing && !wasInWater) {
+            final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : "NPC";
+            com.example.aiplayer.network.NpcSpeechPacket.sendToTrackers(mannequin,
+                "I'm in the water; I'm steering myself to a clear dry spot now!");
+            final MinecraftServer server = level.getServer();
+            if (server != null) {
+                NpcSession.append(server, mannequin.getUUID(), new NpcSession(NpcSession.ROLE_SYSTEM,
+                    "[WATER SAFETY] You are in water. The mod is steering you to a clear, supported dry spot. "
+                    + "Do not issue conflicting movement actions; continue your task after you reach dry ground."));
+            }
+            LOGGER.info("NPC {} entered water — automatic shore steering engaged", npcName);
+        }
+
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : "NPC";
+
+        // Swim so it looks right (Mannequin supports the SWIMMING pose).
+        if (mannequin.getPose() != net.minecraft.world.entity.Pose.SWIMMING) {
+            mannequin.setPose(net.minecraft.world.entity.Pose.SWIMMING);
+        }
+
+        // Keep it from drowning while the mod handles the swimming: top the air supply back up.
+        if (mannequin.getAirSupply() < mannequin.getMaxAirSupply()) {
+            mannequin.setAirSupply(mannequin.getMaxAirSupply());
+        }
+
+        // Buoyancy: if the NPC's eyes are under water, push it up so its head stays above the surface;
+        // at the surface, hover. This is what keeps it from sinking and drowning.
+        // Reapply a jump-sized upward velocity each tick while submerged. A small buoyancy value is
+        // cancelled by gravity on a mannequin, so it only bobs in place instead of reaching air.
+        final double buoyancy = mannequin.isUnderWater() ? 0.42D : 0.12D;
+
+        // A requested move is an explicit intention to cross water; keep following that destination
+        // rather than redirecting to the nearest shore. Buoyancy and air refill still protect it.
+        if (explicitCrossing) {
+            final double dx = state.walkTarget.x - mannequin.getX();
+            final double dz = state.walkTarget.z - mannequin.getZ();
+            final double len = Math.sqrt(dx * dx + dz * dz);
+            if (len > 0.001D) {
+                final float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+                mannequin.setYRot(yaw);
+                mannequin.setYBodyRot(yaw);
+                mannequin.setYHeadRot(yaw);
+                mannequin.setDeltaMovement(dx / len * 0.25D, buoyancy, dz / len * 0.25D);
+            } else {
+                mannequin.setDeltaMovement(0.0D, buoyancy, 0.0D);
+            }
+            NpcData.addExhaustion(mannequin, 0.005F);
+            return;
+        }
+
+        // Steer toward the nearest dry land so it actually gets out of the water. Recompute the target
+        // periodically (the scan is a bit expensive) and keep it while swimming.
+        if (state.swimShoreTarget == null || state.tick % 20 == 0
+                || !isDryWalkableBlock(level, state.swimShoreTarget)) {
+            state.swimShoreTarget = findNearestDryLand(mannequin, level, 24);
+        }
+        final net.minecraft.core.BlockPos shore = state.swimShoreTarget;
+        if (shore != null) {
+            final double dx = shore.getX() + 0.5 - mannequin.getX();
+            final double dz = shore.getZ() + 0.5 - mannequin.getZ();
+            final double len = Math.sqrt(dx * dx + dz * dz);
+            if (len > 0.001) {
+                final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
+                mannequin.setYRot(yaw);
+                mannequin.setYBodyRot(yaw);
+                mannequin.setYHeadRot(yaw);
+
+                if (state.tick % 20 == 0) {
+                    com.example.aiplayer.network.NpcTracePacket.publish(level.getServer(), mannequin.getUUID(),
+                        npcName, "WATER RESCUE", "Steering to walkable dry ground at "
+                            + shore.getX() + ", " + shore.getY() + ", " + shore.getZ());
+                }
+
+                // Near shore, repeatedly apply a full jump impulse while steering forward so the
+                // NPC can climb over the bank rather than pressing against its side.
+                if (len <= 2.5) {
+                    if (mannequin.onGround()) {
+                        mannequin.setDeltaMovement(dx / len * 0.30D, 0.42D, dz / len * 0.30D);
+                    } else {
+                        mannequin.setDeltaMovement(dx / len * 0.30D, Math.max(buoyancy, 0.42D), dz / len * 0.30D);
+                    }
+                    NpcData.addExhaustion(mannequin, 0.005F);
+                    return;
+                }
+
+                // Deep in the middle: swim at a steady pace toward the shore.
+                final double speed = 0.20;
+                mannequin.setDeltaMovement(dx / len * speed, buoyancy, dz / len * speed);
+                NpcData.addExhaustion(mannequin, 0.005F);
+                return;
+            }
+        }
+
+        // No supported landing spot is currently loaded nearby: tread water until the next scan.
+        if (state.tick % 200 == 0) {
+            LOGGER.warn("NPC {} is in water but no walkable dry ground was found within 24 blocks", npcName);
+            com.example.aiplayer.network.NpcTracePacket.publish(level.getServer(), mannequin.getUUID(),
+                npcName, "WATER RESCUE", "No walkable dry ground found within 24 blocks; treading water.");
+        }
+        mannequin.setDeltaMovement(0.0D, buoyancy, 0.0D);
+        NpcData.addExhaustion(mannequin, 0.005F);
+    }
+
+    /**
+     * Finds the nearest block of dry land within the given radius: a block that isn't water/lava and
+     * has a non-water block above it (so it's standable, dry ground). Returns null if there's no dry
+     * land in range (e.g. mid-ocean), in which case the NPC just treads water until it's near shore.
+     */
+    private static net.minecraft.core.BlockPos findNearestDryLand(final Mannequin mannequin, final ServerLevel level, final int radius) {
+        final net.minecraft.core.BlockPos origin = mannequin.blockPosition();
+        net.minecraft.core.BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (int dy = -3; dy <= 1; dy++) {
+                    final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                    if (!level.hasChunkAt(pos) || !isDryWalkableBlock(level, pos)) {
+                        continue;
+                    }
+                    final double cx = pos.getX() + 0.5 - mannequin.getX();
+                    final double cz = pos.getZ() + 0.5 - mannequin.getZ();
+                    final double horizontalDist = Math.sqrt(cx * cx + cz * cz);
+                    final double dist = horizontalDist + Math.abs(dy) * 0.75D;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = pos;
+                    }
+                }
+            }
+        }
+        return best;
     }
 
     /**
@@ -837,6 +1958,13 @@ public final class NpcManager {
                 final String attackerName = attacker.getName().getString();
                 if (NpcData.getRelationship(mannequin, attackerName).equals(NpcData.RELATION_ENEMY)) {
                     // Defend: attack the enemy.
+                    equipActionItem(mannequin, stack ->
+                        itemPathEndsWith(stack, "_sword")
+                            || itemPathEndsWith(stack, "_axe")
+                            || itemPathEndsWith(stack, "trident")
+                            || itemPathEndsWith(stack, "mace"));
+                    mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                        net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
                     attacker.hurt(mannequin.damageSources().mobAttack(mannequin), 4.0F);
                     attacker.knockback(0.4, mannequin.getX() - attacker.getX(), mannequin.getZ() - attacker.getZ(),
                         mannequin.damageSources().mobAttack(mannequin), 4.0F, false);
@@ -872,6 +2000,13 @@ public final class NpcManager {
             final net.minecraft.world.entity.LivingEntity friendAttacker = findAttacker(otherNpc);
             if (friendAttacker instanceof net.minecraft.world.entity.monster.Monster monster) {
                 // Help: hit the monster attacking the friend.
+                equipActionItem(mannequin, stack ->
+                    itemPathEndsWith(stack, "_sword")
+                        || itemPathEndsWith(stack, "_axe")
+                        || itemPathEndsWith(stack, "trident")
+                        || itemPathEndsWith(stack, "mace"));
+                mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                    net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
                 monster.hurt(mannequin.damageSources().mobAttack(mannequin), 4.0F);
                 monster.knockback(0.4, mannequin.getX() - monster.getX(), mannequin.getZ() - monster.getZ(),
                     mannequin.damageSources().mobAttack(mannequin), 4.0F, false);
@@ -895,11 +2030,11 @@ public final class NpcManager {
         }
         final double distance = mannequin.distanceTo(player);
         // Keep a few blocks' distance; walk toward the player if too far.
-        if (distance > 4.0) {
+        if (distance > 4.0 && !state.inWaterRescueActive) {
             final double dx = player.getX() - mannequin.getX();
             final double dz = player.getZ() - mannequin.getZ();
             final double len = Math.sqrt(dx * dx + dz * dz);
-            if (len > 0.001) {
+            if (len > 0.001 && !wouldMoveIntoWater(mannequin, dx, dz)) {
                 final double speed = 0.25;
                 mannequin.setDeltaMovement((dx / len) * speed, mannequin.getDeltaMovement().y, (dz / len) * speed);
                 final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
@@ -907,6 +2042,8 @@ public final class NpcManager {
                 mannequin.setYBodyRot(yaw);
                 mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
                 NpcData.addExhaustion(mannequin, 0.005F);
+            } else if (len > 0.001) {
+                mannequin.setDeltaMovement(0.0D, mannequin.getDeltaMovement().y, 0.0D);
             }
         }
     }
@@ -1004,15 +2141,19 @@ public final class NpcManager {
         final double dx = target.x - mannequin.getX();
         final double dz = target.z - mannequin.getZ();
         final double len = Math.sqrt(dx * dx + dz * dz);
-        if (len > 0.001) {
-            final double speed = 0.25;
-            mannequin.setDeltaMovement((dx / len) * speed, mannequin.getDeltaMovement().y, (dz / len) * speed);
-            final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
-            mannequin.setYRot(yaw);
-            mannequin.setYBodyRot(yaw);
-            mannequin.move(MoverType.SELF, mannequin.getDeltaMovement());
-            NpcData.addExhaustion(mannequin, 0.005F);
+        final NpcState state = STATES.get(mannequin.getUUID());
+        if (state == null || len <= 0.001D || state.walkTarget != null) {
+            return;
         }
+        state.walkTarget = target;
+        state.walkWaterWaypoints.clear();
+        state.walkThroughWater = false;
+        state.walkStepsRemaining = (int) (len * 4.0D) + 40;
+        state.walkTickCounter = 0;
+        final float yaw = (float) (Math.toDegrees(Math.atan2(-dx, dz)));
+        mannequin.setYRot(yaw);
+        mannequin.setYBodyRot(yaw);
+        mannequin.setYHeadRot(yaw);
     }
 
     /**
@@ -1109,6 +2250,22 @@ public final class NpcManager {
             return;
         }
 
+        // Parallel-LLM limit: don't start a new turn if we've already hit the configured maximum of
+        // simultaneous LLM turns. (When parallel_llm is 1, this serializes turns; when higher, up to
+        // that many run at once.) Checked once per tick before we pick anyone.
+        final NpcConfig parallelConfig = NpcConfig.load(server);
+        if (!parallelConfig.isConfigured()) {
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicInteger activeTurns =
+            ACTIVE_LLM_TURNS.computeIfAbsent(server, ignored -> new java.util.concurrent.atomic.AtomicInteger());
+        if (activeTurns.get() >= parallelConfig.getParallelLlm()) {
+            return;
+        }
+
+        // First pass: collect every NPC that is eligible for a turn this tick (autonomous, not busy,
+        // and has waited long enough). We do this in a list so we can rotate through them fairly.
+        final java.util.List<Mannequin> eligible = new java.util.ArrayList<>();
         for (final Entity entity : level.getAllEntities()) {
             if (!(entity instanceof Mannequin mannequin)) {
                 continue;
@@ -1117,25 +2274,41 @@ public final class NpcManager {
             if (state == null || !state.autonomous || state.agentBusy) {
                 continue;
             }
-
             state.ticksSinceLastTurn++;
-            // Pace autonomous turns: run one every ~200 ticks (10 seconds) so the NPC doesn't
-            // spin in fast, repetitive cycles.
-            if (state.ticksSinceLastTurn < AUTONOMY_TURN_INTERVAL) {
+            // Pace autonomous turns so an NPC doesn't spin in fast, repetitive cycles. The pacing is
+            // configurable (turnPacingTicks); fall back to the default constant if unset.
+            final Integer pacing = AIPlayerConfig.TURN_PACING_TICKS.get();
+            final int interval = pacing != null && pacing > 0 ? pacing : AUTONOMY_TURN_INTERVAL;
+            if (state.ticksSinceLastTurn < interval) {
                 continue;
             }
+            eligible.add(mannequin);
+        }
+        if (eligible.isEmpty()) {
+            return;
+        }
 
-            // Parallel-LLM limit: don't start a new turn if we've already hit the configured maximum
-            // of simultaneous LLM turns. (When parallel_llm is 1, this serializes turns; when higher,
-            // up to that many run at once.)
-            final NpcConfig parallelConfig = NpcConfig.load(server);
-            if (ACTIVE_LLM_TURNS.get() >= parallelConfig.getParallelLlm()) {
-                continue;
+        // Second pass: hand out turns starting from the rotating pointer, so the "active" NPCs take
+        // turns in order and the others get their chance too (instead of the same few running forever
+        // while later ones starve). We allow up to the parallel limit to start this tick.
+        int started = 0;
+        final int rotation = TURN_ROTATION.getAndIncrement();
+        for (int k = 0; k < eligible.size() && started < parallelConfig.getParallelLlm(); k++) {
+            final Mannequin mannequin = eligible.get((rotation + k) % eligible.size());
+            final NpcState state = STATES.get(mannequin.getUUID());
+            if (state == null || !state.autonomous || state.agentBusy) {
+                continue; // Re-check: state may have changed during this tick.
             }
 
+            final String turnPrompt = buildAutonomousPrompt(server, mannequin);
+            final UUID npcUuid = mannequin.getUUID();
+            final String npcName = mannequin.getCustomName() != null
+                ? mannequin.getCustomName().getString()
+                : npcUuid.toString();
             state.ticksSinceLastTurn = 0;
             state.agentBusy = true;
-            ACTIVE_LLM_TURNS.incrementAndGet();
+            activeTurns.incrementAndGet();
+            started++;
 
             // Capture what we need for the background task.
             final Mannequin npc = mannequin;
@@ -1147,12 +2320,16 @@ public final class NpcManager {
                     // REM memory-verification pass) instead of taking a normal turn. After sleeping it
                     // wakes with a small context and can keep going.
                     final NpcConfig sleepConfig = NpcConfig.load(finalServer);
+                    if (!sleepConfig.isConfigured()) {
+                        return;
+                    }
+                    final NpcAgent agent = new NpcAgent(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
+                    final NpcAgent.PreparedTurn preparedTurn = agent.prepareTurn(turnPrompt);
 
                     // Debug aid: if enabled, announce each autonomous AI tick in chat so the player can
                     // see the cycle actually running (and confirm autonomy is wired up).
                     if (sleepConfig.isConfigured()) {
-                        final NpcAgent probe = new NpcAgent(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
-                        final int[] usage = probe.computeContextUsage(); // [usedTokens, windowTokens, percentage, windowSource]
+                        final int[] usage = agent.computeContextUsage(preparedTurn); // [usedTokens, windowTokens, percentage, windowSource]
                         final int usedTokens = usage[0];
                         final int windowTokens = usage[1];
                         final int percentage = usage[2];
@@ -1163,49 +2340,78 @@ public final class NpcManager {
                         // and percentage), so the player can see how much of the (possibly parallel-split)
                         // window each NPC is using and how to size their parallel_llm.
                         if (sleepConfig.isDebugTicks()) {
-                            final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : npc.getUUID().toString();
                             // Troubleshooting aid: show how many session messages the NPC actually has
                             // loaded, so a session that keeps resetting to zero is obvious at a glance.
-                            final int sessionMessages = NpcSession.load(finalServer, npc.getUUID()).size();
-                            finalServer.getPlayerList().broadcastSystemMessage(
+                            final int sessionMessages = NpcSession.load(finalServer, npcUuid).size();
+                            finalServer.execute(() -> finalServer.getPlayerList().broadcastSystemMessage(
                                 net.minecraft.network.chat.Component.literal("[AI cycle] " + npcName
                                     + " — context: " + usedTokens + "/" + windowTokens + " tokens (" + percentage
-                                    + "%, window: " + windowLabel + "), session: " + sessionMessages + " msgs"), false);
+                                    + "%, window: " + windowLabel + "), session: " + sessionMessages + " msgs"), false));
                         }
 
                         // Sleep gate: if context usage is at/above the threshold, the NPC sleeps. If
                         // there's no bed nearby, it sleeps where it stands (compaction still runs).
                         if (percentage >= sleepConfig.getSleepThreshold()) {
                             LOGGER.info("NPC {} is sleeping: context usage {}% >= threshold {}%",
-                                npc.getUUID(), percentage, sleepConfig.getSleepThreshold());
+                                npcUuid, percentage, sleepConfig.getSleepThreshold());
                             final NpcCompaction compaction = new NpcCompaction(finalServer, npc, sleepConfig, new com.example.aiplayer.llm.LlmClient());
                             compaction.sleep();
                             return; // The next tick will run a normal turn with the compacted context.
                         }
                     }
-                    runAutonomousTurn(finalServer, npc);
+                    agent.runTurn(preparedTurn);
                 } finally {
-                    ACTIVE_LLM_TURNS.decrementAndGet();
-                    final NpcState s = STATES.get(npc.getUUID());
-                    if (s != null) {
-                        s.agentBusy = false;
-                    }
+                    activeTurns.decrementAndGet();
+                    finalServer.execute(() -> {
+                        if (lastServer != finalServer) {
+                            return;
+                        }
+                        final NpcState s = STATES.get(npcUuid);
+                        if (s != null) {
+                            s.agentBusy = false;
+                        }
+                    });
                 }
             });
         }
     }
 
     /**
+     * Summarizes what other nearby AI Players are currently focused on (their long-term goal or
+     * active plan), so this NPC can coordinate — e.g. pick a different niche instead of everyone
+     * doing the same thing. Returns an empty string if no other NPCs are nearby.
+     */
+    public static String describeNearbyNpcActivity(final MinecraftServer server, final Mannequin self) {
+        final StringBuilder sb = new StringBuilder();
+        for (final UUID uuid : STATES.keySet()) {
+            if (uuid.equals(self.getUUID())) {
+                continue;
+            }
+            final Entity entity = findNpcEntity(server, uuid);
+            if (!(entity instanceof Mannequin other) || other.distanceTo(self) > 32) {
+                continue;
+            }
+            final String name = npcDisplayName(other);
+            final NpcPlan plan = NpcPlan.load(server, uuid);
+            if (plan != null && plan.status.equals(NpcPlan.STATUS_ACTIVE)) {
+                sb.append("- ").append(name).append(" is working on: \"").append(plan.goal).append("\"\n");
+            } else {
+                final String goal = NpcData.getGoal(other);
+                if (goal != null && !goal.isEmpty()) {
+                    sb.append("- ").append(name).append("'s goal: ").append(goal).append("\n");
+                } else {
+                    sb.append("- ").append(name).append(" is idle / hasn't set a goal\n");
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
      * Runs one autonomous agent turn for an NPC (off the main thread). The NPC observes its
      * surroundings and decides what to do; the agent loop executes any tool calls.
      */
-    private static void runAutonomousTurn(final MinecraftServer server, final Mannequin npc) {
-        final NpcConfig config = NpcConfig.load(server);
-        if (!config.isConfigured()) {
-            return; // No LLM configured; skip silently.
-        }
-
-        final NpcAgent agent = new NpcAgent(server, npc, config, new com.example.aiplayer.llm.LlmClient());
+    private static String buildAutonomousPrompt(final MinecraftServer server, final Mannequin npc) {
         // The NPC "thinks" about its current situation. The prompt references its actual survival
         // state and recent chat so it acts on real circumstances instead of repeating itself.
         final int hunger = NpcData.getHunger(npc);
@@ -1222,18 +2428,99 @@ public final class NpcManager {
             prompt.append("Do NOT restart the plan from the beginning. ");
         } else {
             prompt.append("Time passes in the world. Consider your current state and recent events, then take ");
-            prompt.append("one concrete action (move, mine/gather, build, eat, or talk). ");
+            prompt.append("one purposeful action suited to your situation. Choose among exploring, farming, forestry, ");
+            prompt.append("building, crafting, fishing, socializing, or gathering a specific needed resource; mining is not the default. ");
             prompt.append("Do NOT repeat something you already did or said recently — check your session history. ");
-            prompt.append("If you have a multi-step job ahead (e.g. mine a patch, gather materials, eat up to full), ");
-            prompt.append("use set_plan to plan it out, then work through it with advance_plan across turns. ");
+            prompt.append("If you have a multi-step job ahead, ");
+            prompt.append("use set_plan to plan it out, then carry out clear, independent actions in ordered batches of up to 8 per response. ");
+            prompt.append("Review the batch results before using advance_plan, and continue the plan across turns. ");
+            final String goal = NpcData.getGoal(npc);
+            if (goal == null || goal.isBlank()) {
+                prompt.append("You have no long-term goal yet. Choose one that fits your role and surroundings, ");
+                prompt.append("check nearby NPC goals so you do not duplicate them, and save it with set_goal. ");
+            }
         }
         if (hunger <= 6) {
             prompt.append("You are hungry (").append(hunger).append("/20). Eating comes FIRST: if you have an active plan, ");
             prompt.append("pause it (do not abandon it — remember what you were doing), use the eat tool to eat food from your ");
             prompt.append("inventory until you are no longer hungry, then go back to your original plan and continue where you left off. ");
         }
+
+        // The role this NPC agreed to during the group huddle: lean toward it, but it's a suggestion,
+        // not a hard lock (it can deviate if the situation calls for it).
+        final String role = NpcData.getRole(npc);
+        if (role != null && !role.isEmpty()) {
+            prompt.append("Your agreed role in the group is: ").append(role)
+                .append(". Focus your actions on that role (e.g. if you're a farmer, till/plant/harvest; ")
+                .append("if a builder, build; if a gatherer, collect wood/stone). It's a suggestion — you ")
+                .append("can deviate if something more urgent comes up, but generally stick to your role. ");
+        }
+
+        // The shared group project (if any): if the crew is building something together, work toward
+        // it instead of doing your own thing. Use the group_project tool (status / join / build_next).
+        final GroupProject groupProject = GroupProject.load(server);
+        if (groupProject != null && groupProject.active) {
+            prompt.append("The group is working on a shared project: \"").append(groupProject.goal)
+                .append("\". If you're a builder, use group_project (status to see progress, build_next to ")
+                .append("place the next block of the shared design). Contribute to the group's structure ")
+                .append("instead of building something separate. ");
+        }
+
+        // Shared spatial knowledge: nearby resources, hazards, landmarks, and waypoints.
+        final WorldKnowledge knowledge = WorldKnowledge.load(server);
+        final String currentDimension = npc.level().dimension().identifier().toString();
+        final java.util.List<WorldKnowledge.LocationRecord> nearbyKnowledge = knowledge.records.stream()
+            .filter(record -> record.dimension.isEmpty() || record.dimension.equals(currentDimension))
+            .sorted(java.util.Comparator.comparingDouble(record -> record.pos().distSqr(npc.blockPosition())))
+            .limit(8)
+            .toList();
+        if (!nearbyKnowledge.isEmpty()) {
+            prompt.append("Known shared locations (nearest first, including legacy records with unknown dimension; ")
+                .append("use world_knowledge list for more and verify stale records):\n");
+            for (final WorldKnowledge.LocationRecord record : nearbyKnowledge) {
+                prompt.append("- [").append(record.category).append("] ").append(record.description)
+                    .append(" at (").append(record.x).append(", ").append(record.y).append(", ")
+                    .append(record.z).append(")");
+                if (record.dimension.isEmpty()) {
+                    prompt.append(" [dimension unknown]");
+                }
+                if (record.stale) {
+                    prompt.append(" [stale; verify before relying on it]");
+                }
+                prompt.append('\n');
+            }
+        }
+
+        // Claimed regions: if you're inside (or near) a region you belong to, you can gather and
+        // coordinate there. Regions protect their area when engaged.
+        final Region regions = Region.load(server);
+        if (!regions.claims.isEmpty()) {
+            boolean inOwnRegion = false;
+            for (final Region.Claim claim : regions.claims) {
+                if (claim.members.contains(npc.getUUID()) && claim.contains(npc.blockPosition())) {
+                    prompt.append("You are inside your claimed region \"").append(claim.name)
+                        .append("\" — a good place to gather, coordinate, and work with the group. ");
+                    inOwnRegion = true;
+                    break;
+                }
+            }
+            if (!inOwnRegion) {
+                prompt.append("There are claimed regions in this world (use region list to see them). ");
+            }
+        }
+
+        // Coordination: tell the NPC what other nearby AI Players are focused on, so it can divide
+        // labor (pick a different niche) instead of everyone doing the same thing.
+        final String nearbyActivity = describeNearbyNpcActivity(server, npc);
+        if (!nearbyActivity.isEmpty()) {
+            prompt.append("Other AI Players nearby and what they're doing:\n").append(nearbyActivity);
+            prompt.append("Coordinate with them: if someone is already handling a task (e.g. building, ");
+            prompt.append("farming, gathering), don't duplicate it — pick a DIFFERENT niche or help them. ");
+            prompt.append("You can use the say tool to propose who does what. ");
+        }
+
         prompt.append("Stay in character and act autonomously.");
-        agent.runTurn(prompt.toString());
+        return prompt.toString();
     }
 
     /**

@@ -58,6 +58,18 @@ public final class LlmClient {
         final JsonArray tools,
         final Integer maxTokens
     ) throws Exception {
+        return chatCompletion(baseUrl, apiKey, model, messages, tools, maxTokens, 120);
+    }
+
+    public Completion chatCompletion(
+        final String baseUrl,
+        final String apiKey,
+        final String model,
+        final List<JsonObject> messages,
+        final JsonArray tools,
+        final Integer maxTokens,
+        final int timeoutSeconds
+    ) throws Exception {
         final JsonObject body = new JsonObject();
         body.addProperty("model", model);
         body.add("messages", gson.toJsonTree(messages));
@@ -73,7 +85,7 @@ public final class LlmClient {
         final String trimmed = root.endsWith("/") ? root.substring(0, root.length() - 1) : root;
         final HttpRequest.Builder builder = HttpRequest.newBuilder()
             .uri(URI.create(trimmed + "/chat/completions"))
-            .timeout(Duration.ofSeconds(3600))
+            .timeout(Duration.ofSeconds(Math.max(15, Math.min(600, timeoutSeconds))))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(body)));
 
@@ -114,10 +126,20 @@ public final class LlmClient {
         if (message != null && message.has("tool_calls") && message.get("tool_calls").isJsonArray()) {
             for (final JsonElement tcElement : message.getAsJsonArray("tool_calls")) {
                 final JsonObject tc = tcElement.getAsJsonObject();
-                final String id = tc.has("id") && !tc.get("id").isJsonNull() ? tc.get("id").getAsString() : "";
+                final String parsedId = tc.has("id") && !tc.get("id").isJsonNull()
+                    ? tc.get("id").getAsString()
+                    : "";
+                final String id = parsedId.isBlank()
+                    ? "call_" + java.util.UUID.randomUUID()
+                    : parsedId;
                 final JsonObject function = tc.has("function") ? tc.getAsJsonObject("function") : null;
                 final String name = function != null && function.has("name") ? function.get("name").getAsString() : "";
-                final String arguments = function != null && function.has("arguments") ? function.get("arguments").getAsString() : "{}";
+                final JsonElement argumentsElement = function != null ? function.get("arguments") : null;
+                final String arguments = argumentsElement == null || argumentsElement.isJsonNull()
+                    ? "{}"
+                    : argumentsElement.isJsonPrimitive()
+                        ? argumentsElement.getAsString()
+                        : argumentsElement.toString();
                 toolCalls.add(new ToolCall(id, name, arguments));
             }
         }

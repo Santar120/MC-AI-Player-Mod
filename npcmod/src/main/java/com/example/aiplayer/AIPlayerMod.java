@@ -27,6 +27,7 @@ public final class AIPlayerMod {
             );
             // Client-side: set up the overhead speech-bubble renderer for NPC speech.
             com.example.aiplayer.client.NpcSpeechBubbles.init();
+            com.example.aiplayer.client.NpcSpectatorOverlay.init();
         }
 
         // Network channel for NPC speech (server -> client bubbles). Registered on both sides.

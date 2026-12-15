@@ -25,10 +25,20 @@ public final class AIPlayerConfig {
     public static final ForgeConfigSpec.ConfigValue<String> MODEL;
     public static final ForgeConfigSpec.ConfigValue<Integer> SLEEP_THRESHOLD;
     public static final ForgeConfigSpec.ConfigValue<Integer> MAX_TOKENS;
+    public static final ForgeConfigSpec.ConfigValue<Integer> REQUEST_TIMEOUT_SECONDS;
     public static final ForgeConfigSpec.ConfigValue<Integer> PARALLEL_LLM;
     public static final ForgeConfigSpec.ConfigValue<Integer> CONTEXT_WINDOW;
     public static final ForgeConfigSpec.ConfigValue<Boolean> SPEECH_BUBBLES;
     public static final ForgeConfigSpec.ConfigValue<Boolean> DEBUG_TICKS;
+    public static final ForgeConfigSpec.ConfigValue<Boolean> GROUP_HUDDLE;
+    public static final ForgeConfigSpec.ConfigValue<Integer> TURN_PACING_TICKS;
+
+    // ---- Default AI Players spawned when a new world is created ----
+
+    public static final ForgeConfigSpec.ConfigValue<Integer> DEFAULT_SPAWN_COUNT;
+    public static final ForgeConfigSpec.ConfigValue<java.util.List<? extends String>> DEFAULT_SPAWN_NAMES;
+    public static final ForgeConfigSpec.ConfigValue<java.util.List<? extends Boolean>> DEFAULT_SPAWN_RANDOM_NAMES;
+    public static final ForgeConfigSpec.ConfigValue<java.util.List<? extends Boolean>> DEFAULT_SPAWN_GROW;
 
     static {
         final ForgeConfigSpec.Builder builder = new ForgeConfigSpec.Builder();
@@ -53,6 +63,9 @@ public final class AIPlayerConfig {
         MAX_TOKENS = builder
             .comment("Maximum completion tokens per model step. Default 1024.")
             .defineInRange("maxTokens", 1024, 1, 32768);
+        REQUEST_TIMEOUT_SECONDS = builder
+            .comment("Maximum seconds to wait for one LLM response (15-600). Default 120.")
+            .defineInRange("requestTimeoutSeconds", 120, 15, 600);
         PARALLEL_LLM = builder
             .comment("How many AI Players can run LLM turns simultaneously (1-16). When >1, the context window is divided among them. Default 1.")
             .defineInRange("parallelLlm", 1, 1, 16);
@@ -65,6 +78,31 @@ public final class AIPlayerConfig {
         DEBUG_TICKS = builder
             .comment("When true, each autonomous AI tick is announced in chat (debug aid). Default false.")
             .define("debugTicks", false);
+        GROUP_HUDDLE = builder
+            .comment("When true, the AI Players hold a group huddle at world start to plan together and divide roles before acting. Default true.")
+            .define("groupHuddle", true);
+        TURN_PACING_TICKS = builder
+            .comment("How many game ticks between an AI Player's autonomous turns (20 ticks = 1 second). Lower = more active, higher = calmer. Default 40.")
+            .defineInRange("turnPacingTicks", 40, 10, 400);
+
+        builder.pop();
+        builder.comment("Default AI Players spawned automatically when a new world is created").push("defaultSpawns");
+
+        DEFAULT_SPAWN_COUNT = builder
+            .comment("How many AI Players to spawn automatically in a new world (0-8). Default 0 (disabled).")
+            .defineInRange("spawnCount", 0, 0, 8);
+        DEFAULT_SPAWN_NAMES = builder
+            .comment("Names for the default AI Players (one per row, up to 8).")
+            .defineListAllowEmpty("spawnNames", java.util.List.of(),
+                o -> o instanceof String);
+        DEFAULT_SPAWN_RANDOM_NAMES = builder
+            .comment("When true for a row, that AI Player gets a random name instead of the typed one.")
+            .defineListAllowEmpty("spawnRandomNames", java.util.List.of(),
+                o -> o instanceof Boolean);
+        DEFAULT_SPAWN_GROW = builder
+            .comment("When true for a row, that AI Player's personality is allowed to grow/evolve; false locks it.")
+            .defineListAllowEmpty("spawnGrow", java.util.List.of(),
+                o -> o instanceof Boolean);
 
         builder.pop();
         SPEC = builder.build();
@@ -112,6 +150,9 @@ public final class AIPlayerConfig {
             if (MAX_TOKENS.get() != null) {
                 config.setMaxTokens(MAX_TOKENS.get());
             }
+            if (REQUEST_TIMEOUT_SECONDS.get() != null) {
+                config.setRequestTimeoutSeconds(REQUEST_TIMEOUT_SECONDS.get());
+            }
             if (PARALLEL_LLM.get() != null) {
                 config.setParallelLlm(PARALLEL_LLM.get());
             }
@@ -135,5 +176,35 @@ public final class AIPlayerConfig {
     /** Returns true if a string config value is set (non-null and non-blank). */
     private static boolean isSet(final String value) {
         return value != null && !value.trim().isEmpty();
+    }
+
+    /**
+     * Returns the configured default-spawn name for the given row index, or a generated fallback
+     * ("AI Player N") when the list is shorter than the row.
+     */
+    public static String spawnName(final int index) {
+        final java.util.List<? extends String> names = DEFAULT_SPAWN_NAMES.get();
+        if (names != null && index < names.size()) {
+            final String name = names.get(index);
+            if (name != null && !name.trim().isEmpty()) {
+                return name.trim();
+            }
+        }
+        return "AI Player " + (index + 1);
+    }
+
+    /** Returns whether the given row should use a random name (default false). */
+    public static boolean spawnRandomName(final int index) {
+        final java.util.List<? extends Boolean> flags = DEFAULT_SPAWN_RANDOM_NAMES.get();
+        return flags != null && index < flags.size() && Boolean.TRUE.equals(flags.get(index));
+    }
+
+    /** Returns whether the given row's personality may grow (default true). */
+    public static boolean spawnGrow(final int index) {
+        final java.util.List<? extends Boolean> flags = DEFAULT_SPAWN_GROW.get();
+        if (flags == null || index >= flags.size() || flags.get(index) == null) {
+            return true;
+        }
+        return Boolean.TRUE.equals(flags.get(index));
     }
 }

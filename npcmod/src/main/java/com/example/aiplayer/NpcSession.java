@@ -14,7 +14,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.storage.LevelResource;
@@ -49,6 +51,10 @@ public final class NpcSession {
     public String content = "";
     /** Set when role == tool: which tool ran. */
     public String toolName = "";
+    /** Tool call ID required to pair a tool result with the assistant's tool_calls message. */
+    public String toolCallId = "";
+    /** Set on assistant messages that request tools. */
+    public JsonArray toolCalls;
     public final Instant timestamp = Instant.now();
     /** True once a compaction moved this message out of the live context. */
     public boolean archived = false;
@@ -74,6 +80,12 @@ public final class NpcSession {
         if (toolName != null && !toolName.isEmpty()) {
             json.addProperty("toolName", toolName);
         }
+        if (toolCallId != null && !toolCallId.isEmpty()) {
+            json.addProperty("toolCallId", toolCallId);
+        }
+        if (toolCalls != null) {
+            json.add("toolCalls", toolCalls.deepCopy());
+        }
         json.addProperty("timestamp", timestamp.toString());
         json.addProperty("archived", archived);
         return json;
@@ -90,10 +102,70 @@ public final class NpcSession {
         if (json.has("toolName")) {
             message.toolName = json.get("toolName").getAsString();
         }
+        if (json.has("toolCallId")) {
+            message.toolCallId = json.get("toolCallId").getAsString();
+        }
+        if (json.has("toolCalls") && json.get("toolCalls").isJsonArray()) {
+            message.toolCalls = json.getAsJsonArray("toolCalls").deepCopy();
+        }
         if (json.has("archived")) {
             message.archived = json.get("archived").getAsBoolean();
         }
         return message;
+    }
+
+    /** Converts this persisted message to valid OpenAI-compatible chat-history JSON. */
+    public JsonObject toWireMessage() {
+        if (ROLE_TOOL.equals(role) && (toolCallId == null || toolCallId.isEmpty())) {
+            return toHistoricalToolResult();
+        }
+
+        final JsonObject wire = new JsonObject();
+        wire.addProperty("role", role);
+        if (ROLE_TOOL.equals(role)) {
+            wire.addProperty("tool_call_id", toolCallId);
+            wire.addProperty("content", content);
+        } else if (ROLE_ASSISTANT.equals(role) && toolCalls != null) {
+            wire.add("content", content == null || content.isEmpty()
+                ? com.google.gson.JsonNull.INSTANCE
+                : new com.google.gson.JsonPrimitive(content));
+            wire.add("tool_calls", toolCalls.deepCopy());
+        } else {
+            wire.addProperty("content", content);
+        }
+        return wire;
+    }
+
+    public static List<JsonObject> toWireMessages(final List<NpcSession> messages) {
+        final List<JsonObject> wireMessages = new ArrayList<>();
+        final Set<String> toolCallIds = new HashSet<>();
+        for (final NpcSession message : messages) {
+            if (ROLE_ASSISTANT.equals(message.role) && message.toolCalls != null) {
+                for (final JsonElement callElement : message.toolCalls) {
+                    if (callElement.isJsonObject()) {
+                        final JsonObject call = callElement.getAsJsonObject();
+                        if (call.has("id") && !call.get("id").isJsonNull()) {
+                            toolCallIds.add(call.get("id").getAsString());
+                        }
+                    }
+                }
+                wireMessages.add(message.toWireMessage());
+            } else if (ROLE_TOOL.equals(message.role)
+                    && (message.toolCallId == null || !toolCallIds.contains(message.toolCallId))) {
+                // Compaction or legacy session data may leave a result without its assistant call.
+                wireMessages.add(message.toHistoricalToolResult());
+            } else {
+                wireMessages.add(message.toWireMessage());
+            }
+        }
+        return wireMessages;
+    }
+
+    private JsonObject toHistoricalToolResult() {
+        final JsonObject wire = new JsonObject();
+        wire.addProperty("role", ROLE_ASSISTANT);
+        wire.addProperty("content", "Earlier tool result (" + toolName + "): " + content);
+        return wire;
     }
 
     // ---- Store (session.jsonl) ----

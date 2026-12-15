@@ -96,7 +96,8 @@ public final class NpcCompaction {
                 messages.add(user);
 
                 final LlmClient.Completion completion = llmClient.chatCompletion(
-                    config.getBaseUrl(), config.getApiKey(), config.getModel(), messages, new JsonArray(), config.getMaxTokens());
+                    config.getBaseUrl(), config.getApiKey(), config.getModel(), messages, new JsonArray(),
+                    config.getMaxTokens(), config.getRequestTimeoutSeconds());
                 if (completion.text() != null && !completion.text().trim().isEmpty()) {
                     dream = completion.text().trim();
                 }
@@ -138,15 +139,10 @@ public final class NpcCompaction {
         messages.add(system);
 
         // The live (non-archived, non-summary) messages to compress.
-        for (final NpcSession msg : session) {
-            if (msg.archived || msg.role.equals(NpcSession.ROLE_SUMMARY)) {
-                continue;
-            }
-            final JsonObject wire = new JsonObject();
-            wire.addProperty("role", msg.role);
-            wire.addProperty("content", msg.content);
-            messages.add(wire);
-        }
+        final List<NpcSession> liveMessages = session.stream()
+            .filter(msg -> !msg.archived && !msg.role.equals(NpcSession.ROLE_SUMMARY))
+            .toList();
+        messages.addAll(NpcSession.toWireMessages(liveMessages));
 
         // The compaction user instruction.
         final JsonObject instruction = new JsonObject();
@@ -181,7 +177,8 @@ public final class NpcCompaction {
             final LlmClient.Completion completion;
             try {
                 completion = llmClient.chatCompletion(
-                    config.getBaseUrl(), config.getApiKey(), config.getModel(), messages, toolSpecs, config.getMaxTokens()
+                    config.getBaseUrl(), config.getApiKey(), config.getModel(), messages, toolSpecs,
+                    config.getMaxTokens(), config.getRequestTimeoutSeconds()
                 );
             } catch (final Exception e) {
                 LOGGER.error("Compaction LLM call failed for NPC {}", npc.getUUID(), e);
@@ -196,7 +193,9 @@ public final class NpcCompaction {
             // Append the assistant message with tool_calls.
             final JsonObject assistantMessage = new JsonObject();
             assistantMessage.addProperty("role", "assistant");
-            assistantMessage.add("content", completion.text() != null ? com.google.gson.JsonNull.INSTANCE : new com.google.gson.JsonPrimitive(""));
+            assistantMessage.add("content", completion.text() == null
+                ? com.google.gson.JsonNull.INSTANCE
+                : new com.google.gson.JsonPrimitive(completion.text()));
             final JsonArray toolCallsArray = new JsonArray();
             for (final LlmClient.ToolCall call : completion.toolCalls()) {
                 final JsonObject tc = new JsonObject();

@@ -1,7 +1,7 @@
 # Command Reference
 
 All commands use the `/ai-player` prefix. Most commands operate on **the NPC you are looking at**
-(crosshair must be on the NPC), except `spawn` and `list`.
+(crosshair must be on the NPC), except `spawn`, `list`, and `spectate`.
 
 ## spawn
 
@@ -114,6 +114,27 @@ Removes the NPC you are looking at (deletes it from the world and clears its sta
 ```
 
 Reports the number of currently active (tracked) NPCs.
+
+## spectate
+
+```
+/ai-player spectate <npc>
+/ai-player spectate stop
+```
+
+Follow a named AI Player or its UUID with the camera. The left panel shows the latest turn task,
+goals, and state. Use the arrow keys to switch the right panel between latest perception and
+timestamped actions, the live color-coded 11x11 walk grid, and the cached explored-lattice coordinates.
+Live state/perception snapshots refresh only
+when changed, at most every five seconds; action events appear as they happen. It reports observable
+activity, not private model reasoning. The grid labels common local block materials with a dynamic
+symbol palette (up to 32 active) and shows each symbol's block name and tags. Its X/Z cells report
+the nearest visible walkable surface within 11 blocks above or below the NPC, not every block in a
+full 3D volume. The explored-lattice page shows cached exact coordinates from confirmed 11x11 scans;
+it is runtime-only, shared only by NPCs in the same chunk, and trimmed beyond an eight-chunk radius.
+This command requires permission to use cheats.
+
+Use `/ai-player spectate stop` to return to the position and dimension you were in before spectating.
 
 ---
 

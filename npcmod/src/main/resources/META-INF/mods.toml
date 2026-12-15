@@ -4,7 +4,9 @@ license="MIT"
 
 [[mods]]
 modId="aiplayer"
-version="1.0.0"
+# The version is injected from build.gradle at build time (see the processResources task).
+# Do NOT edit this line by hand — change `version` in build.gradle instead.
+version="${mod_version}"
 displayName="AI Player"
 authors="You"
 description='''Spawns player-skinned NPCs with configurable behaviors.'''

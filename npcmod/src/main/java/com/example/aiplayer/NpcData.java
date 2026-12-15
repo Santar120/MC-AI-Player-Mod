@@ -35,6 +35,12 @@ public final class NpcData {
     private static final String TAG_AUTONOMOUS = "NpcAutonomous";
     private static final String TAG_SKILLS = "NpcSkills";
     private static final String TAG_BED_Z = "NpcBedZ";
+    // Designated activity spots the NPC remembers and travels to (farm plot, tree grove, fishing spot).
+    private static final String TAG_SPOT_FARM = "NpcSpotFarm";
+    private static final String TAG_SPOT_TREE = "NpcSpotTree";
+    private static final String TAG_SPOT_FISH = "NpcSpotFish";
+    // The role this NPC agreed to take during the group huddle (e.g. "builder", "farmer").
+    private static final String TAG_ROLE = "NpcRole";
 
     /** Survival-style inventory size (36 slots, like a player). */
     public static final int INVENTORY_SIZE = 36;
@@ -176,9 +182,9 @@ public final class NpcData {
 
     // ---- Autonomy (persisted per-NPC so it survives a world reload) ----
 
-    /** Returns whether the NPC has autonomy enabled (persisted across reloads). */
+    /** Returns whether the NPC has autonomy enabled (persisted across reloads). Defaults to true so freshly spawned NPCs are active without extra commands. */
     public static boolean getAutonomous(final Mannequin npc) {
-        return getTag(npc).getBooleanOr(TAG_AUTONOMOUS, false);
+        return getTag(npc).getBooleanOr(TAG_AUTONOMOUS, true);
     }
 
     /** Sets whether the NPC has autonomy enabled (persisted across reloads). */
@@ -282,6 +288,7 @@ public final class NpcData {
     public static final String SKILL_COMBAT = "combat";
     public static final String SKILL_FISHING = "fishing";
     public static final String SKILL_CRAFTING = "crafting";
+    public static final String SKILL_FARMING = "farming";
 
     /** Returns the NPC's level in the given skill (0 if never practiced). */
     public static int getSkillLevel(final Mannequin npc, final String skill) {
@@ -394,6 +401,83 @@ public final class NpcData {
         tag.putInt(TAG_HOME_X, pos.getX());
         tag.putInt(TAG_HOME_Y, pos.getY());
         tag.putInt(TAG_HOME_Z, pos.getZ());
+        setTag(npc, tag);
+    }
+
+    // ---- Designated activity spots (farm plot, tree grove, fishing spot) ----
+    // These are remembered per-NPC so the NPC can travel back to a place it designated for a
+    // specific activity (farming, tree farming, fishing) instead of doing it wherever it wanders.
+
+    /** Returns the NPC's designated farm-plot position, or null if it hasn't set one. */
+    public static BlockPos getSpotFarm(final Mannequin npc) {
+        return readSpot(getTag(npc), TAG_SPOT_FARM);
+    }
+
+    /** Records (or clears, if pos is null) the NPC's designated farm plot. */
+    public static void setSpotFarm(final Mannequin npc, final BlockPos pos) {
+        writeSpot(npc, TAG_SPOT_FARM, pos);
+    }
+
+    /** Returns the NPC's designated tree-grove position, or null if it hasn't set one. */
+    public static BlockPos getSpotTree(final Mannequin npc) {
+        return readSpot(getTag(npc), TAG_SPOT_TREE);
+    }
+
+    /** Records (or clears, if pos is null) the NPC's designated tree grove. */
+    public static void setSpotTree(final Mannequin npc, final BlockPos pos) {
+        writeSpot(npc, TAG_SPOT_TREE, pos);
+    }
+
+    /** Returns the NPC's designated fishing-spot position, or null if it hasn't set one. */
+    public static BlockPos getSpotFish(final Mannequin npc) {
+        return readSpot(getTag(npc), TAG_SPOT_FISH);
+    }
+
+    /** Records (or clears, if pos is null) the NPC's designated fishing spot. */
+    public static void setSpotFish(final Mannequin npc, final BlockPos pos) {
+        writeSpot(npc, TAG_SPOT_FISH, pos);
+    }
+
+    // ---- Group-huddle role ----
+    // The role an NPC agreed to take when the crew planned together at world start (e.g. "builder",
+    // "farmer", "gatherer"). It's a soft suggestion the NPC's turns lean toward, not a hard lock.
+
+    /** Returns the NPC's agreed group role, or an empty string if it has none. */
+    public static String getRole(final Mannequin npc) {
+        return getTag(npc).getStringOr(TAG_ROLE, "");
+    }
+
+    /** Sets (or clears, if role is null/empty) the NPC's agreed group role. */
+    public static void setRole(final Mannequin npc, final String role) {
+        final CompoundTag tag = getTag(npc);
+        if (role == null || role.isEmpty()) {
+            tag.remove(TAG_ROLE);
+        } else {
+            tag.putString(TAG_ROLE, role);
+        }
+        setTag(npc, tag);
+    }
+
+    /** Reads an XYZ spot from a tag triple, or null if not present. */
+    private static BlockPos readSpot(final CompoundTag tag, final String key) {
+        if (tag.contains(key)) {
+            return new BlockPos(tag.getIntOr(key + "X", 0), tag.getIntOr(key + "Y", 0), tag.getIntOr(key + "Z", 0));
+        }
+        return null;
+    }
+
+    /** Writes an XYZ spot (or removes it if pos is null) using a key triple. */
+    private static void writeSpot(final Mannequin npc, final String key, final BlockPos pos) {
+        final CompoundTag tag = getTag(npc);
+        if (pos == null) {
+            tag.remove(key + "X");
+            tag.remove(key + "Y");
+            tag.remove(key + "Z");
+        } else {
+            tag.putInt(key + "X", pos.getX());
+            tag.putInt(key + "Y", pos.getY());
+            tag.putInt(key + "Z", pos.getZ());
+        }
         setTag(npc, tag);
     }
 

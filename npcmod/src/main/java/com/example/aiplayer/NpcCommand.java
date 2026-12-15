@@ -47,6 +47,7 @@ public final class NpcCommand {
         return Commands.literal("ai-player")
             .then(
                 Commands.literal("spawn")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("name", StringArgument.word())
                         .executes(NpcCommand::spawn)
                         .then(Commands.argument("personality", StringArgument.word())
@@ -58,63 +59,76 @@ public final class NpcCommand {
             )
             .then(
                 Commands.literal("setbehavior")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("behavior", StringArgument.word()).executes(NpcCommand::setBehavior)))
             )
             .then(
                 Commands.literal("setfriend")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::setFriend)))
             )
             .then(
                 Commands.literal("setenemy")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::setEnemy)))
             )
             .then(
                 Commands.literal("follow")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::follow)))
             )
             .then(
                 Commands.literal("setradius")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("radius", IntegerArgument.integer(1, 64)).executes(NpcCommand::setRadius)))
             )
             .then(
                 Commands.literal("setjump")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("jump", StringArgument.word()).executes(NpcCommand::setJump)))
             )
             .then(
                 Commands.literal("skin")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("name", StringArgument.word()).executes(NpcCommand::setSkin)))
             )
             .then(
                 Commands.literal("setfood")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word())
                         .then(Commands.argument("item", StringArgument.word()).executes(NpcCommand::setFood)))
             )
             .then(
                 Commands.literal("feed")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::feed))
             )
             .then(
                 Commands.literal("inventory")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::openInventory))
             )
             .then(
                 Commands.literal("enable-autonomy")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::enableAutonomy))
             )
             .then(
                 Commands.literal("disable-autonomy")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::disableAutonomy))
             )
             .then(
                 Commands.literal("config")
                     .then(Commands.literal("set")
+                        .requires(CHEAT_CHECK)
                         .then(Commands.argument("key", StringArgument.word())
                             .suggests(SUGGEST_CONFIG_KEYS)
                             .then(Commands.argument("value", StringArgument.greedyString())
@@ -124,11 +138,33 @@ public final class NpcCommand {
             )
             .then(
                 Commands.literal("remove")
+                    .requires(CHEAT_CHECK)
                     .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::remove))
             )
+            .then(
+                Commands.literal("spectate")
+                    .requires(CHEAT_CHECK)
+                    .then(Commands.literal("stop").executes(NpcCommand::stopSpectating))
+                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::spectate))
+            )
             .then(Commands.literal("list").executes(NpcCommand::list))
-            .then(Commands.literal("sleepall").executes(NpcCommand::sleepAll));
+            .then(Commands.literal("sleepall").requires(CHEAT_CHECK).executes(NpcCommand::sleepAll));
     }
+
+    /**
+     * Permission gate for commands that can affect the world or NPC state (including inventory
+     * access). Requires the executor to have command permission level 2 (OP / creative), matching
+     * Minecraft's own "commands are cheats" rule. Read-only commands (list, config show/models)
+     * stay available to everyone.
+     *
+     * <p>Minecraft 26.4 requires a {@link net.minecraft.server.permissions.PermissionProviderCheck}
+     * (built via {@link Commands#hasPermission}) rather than a plain predicate for {@code .requires}
+     * — a raw lambda crashes the command-tree rebuild with "Unsupported predicate". So we build the
+     * check once and reuse it.</p>
+     */
+    private static final net.minecraft.server.permissions.PermissionProviderCheck<CommandSourceStack> CHEAT_CHECK =
+        Commands.hasPermission(new net.minecraft.server.permissions.PermissionCheck.Require(
+            net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER));
 
     private static int spawn(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         final CommandSourceStack source = ctx.getSource();
@@ -355,6 +391,7 @@ public final class NpcCommand {
 
         final UUID npcUuid = entity.getUUID();
         final String npcName = entity.getCustomName() != null ? entity.getCustomName().getString() : "(unnamed)";
+        com.example.aiplayer.network.NpcTracePacket.stopSpectatorsOf(source.getServer(), npcUuid);
         NpcManager.removeNpc(npcUuid);
         // Remove the chunk-loader ticket before discarding so we can still read its position.
         if (entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin) {
@@ -453,6 +490,26 @@ public final class NpcCommand {
         return 1;
     }
 
+    private static int spectate(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final net.minecraft.server.level.ServerPlayer player = source.getPlayerOrException();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin npc = requireNpcByTarget(source, target);
+        com.example.aiplayer.network.NpcTracePacket.startSpectating(player, npc);
+        final String npcName = npc.getCustomName() == null ? target : npc.getCustomName().getString();
+        source.sendSuccess(() -> Component.literal("Spectating AI Player '" + npcName
+            + "'. Use /ai-player spectate stop to return."), false);
+        return 1;
+    }
+
+    private static int stopSpectating(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final net.minecraft.server.level.ServerPlayer player = source.getPlayerOrException();
+        com.example.aiplayer.network.NpcTracePacket.stopSpectating(player);
+        source.sendSuccess(() -> Component.literal("Stopped spectating the AI Player."), false);
+        return 1;
+    }
+
     private static NpcManager.NpcState requireNpcState(final CommandSourceStack source) throws CommandSyntaxException {
         final Entity entity = source.getEntityOrException();
         final NpcManager.NpcState state = NpcManager.getState(entity.getUUID());
@@ -506,13 +563,26 @@ public final class NpcCommand {
 
             @Override
             public net.minecraft.world.inventory.AbstractContainerMenu createMenu(final int containerId, final net.minecraft.world.entity.player.Inventory playerInventory, final net.minecraft.world.entity.player.Player playerEntity) {
-                // Build a container backed by the NPC's persisted inventory.
-                final net.minecraft.world.SimpleContainer container = new net.minecraft.world.SimpleContainer(NpcData.INVENTORY_SIZE);
+                // Mirror changes back to the NPC's persistent inventory so taking an item cannot
+                // leave the original stack behind.
+                final boolean[] initialized = {false};
+                final net.minecraft.world.SimpleContainer container =
+                    new net.minecraft.world.SimpleContainer(NpcData.INVENTORY_SIZE) {
+                        @Override
+                        public void setChanged() {
+                            super.setChanged();
+                            if (initialized[0]) {
+                                for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                                    NpcData.setItem(mannequin, slot, getItem(slot));
+                                }
+                                NpcFileStorage.save(source.getServer(), mannequin);
+                            }
+                        }
+                    };
                 for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
                     container.setItem(slot, NpcData.getItem(mannequin, slot));
                 }
-                // Note: changes made in this UI are not written back automatically; a follow-up
-                // can persist them by listening to container changes.
+                initialized[0] = true;
                 return net.minecraft.world.inventory.ChestMenu.threeRows(containerId, playerInventory, container);
             }
         });

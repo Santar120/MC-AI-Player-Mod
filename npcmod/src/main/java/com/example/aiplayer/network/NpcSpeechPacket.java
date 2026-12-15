@@ -48,6 +48,8 @@ public final class NpcSpeechPacket {
             // and marks the packet handled), so we can touch game state directly.
             .consumerMainThread((speech, context) -> NpcClient.onSpeech(speech.entityId(), speech.message()))
             .add();
+
+        NpcTracePacket.register(channel);
         LOGGER.info("AI Player speech channel registered");
     }
 

@@ -6,6 +6,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -20,23 +22,20 @@ import net.minecraft.world.phys.Vec3;
  * <p>Tools are added incrementally; this first set covers memory, chat, and perception.</p>
  */
 public final class NpcToolRegistry {
+    private static final double MINING_HORIZONTAL_RANGE = 1.8D;
+    private static final double MAX_MINING_REACH = 5.0D;
+    private static final double MAX_MINING_APPROACH_DISTANCE = 16.0D;
+    private static final String GRID_MATERIAL_SYMBOLS = "abcdefghijklmnopqrstuvwxyz0123456789";
+    private static final int GRID_MATERIAL_LIMIT = 32;
+    private static final int GRID_VERTICAL_SCAN_RANGE = 11;
+
+    private record WalkGridCell(String fixedSymbol,
+                                net.minecraft.world.level.block.state.BlockState material,
+                                int height, boolean blocked) {}
+
     private final MinecraftServer server;
     private final Mannequin npc;
     private final List<Tool> tools = new ArrayList<>();
-
-    /**
-     * Command roots that AI Players are NOT allowed to run via run_command. These change the server
-     * or other entities (time, weather, giving items, teleporting, summoning, killing, editing blocks)
-     * and are exactly the abuse the NPC was doing. Inspect-only commands (data get/query, etc.) remain
-     * allowed so the NPC can read its own state.
-     */
-    private static final java.util.Set<String> BLOCKED_COMMAND_ROOTS = java.util.Set.of(
-        "time", "weather", "give", "tp", "teleport", "summon", "kill", "setblock", "fill", "setworldspawn",
-        "gamemode", "difficulty", "effect", "enchant", "xp", "experience", "clear", "replaceitem", "item",
-        "op", "deop", "ban", "kick", "whitelist", "reload", "stop", "save-off", "save-on", "forceload",
-        "spreadplayers", "ride", "schedule", "function", "tag", "scoreboard", "team", "title", "tellraw",
-        "w", "msg", "me", "help", "list", "debug", "place", "setidblock", "clone"
-    );
 
     /** One callable capability. */
     public interface Tool {
@@ -49,10 +48,47 @@ public final class NpcToolRegistry {
         String execute(final JsonObject arguments);
     }
 
+    private interface TimedMiningTool extends Tool {
+        CompletableFuture<String> executeAsync(final JsonObject arguments);
+    }
+
     public NpcToolRegistry(final MinecraftServer server, final Mannequin npc) {
         this.server = server;
         this.npc = npc;
         registerBuiltinTools();
+    }
+
+    /**
+     * Runs a world-mutating callable ON the server thread and blocks the calling (background) thread
+     * until it finishes, returning the callable's result.
+     *
+     * <p>Minecraft requires all world changes (breaking/placing blocks, spawning entities) to happen
+     * on the server thread. But the NPC's agent loop runs on a background thread (so slow LLM calls
+     * don't freeze the game). Doing world edits directly from that background thread is a threading
+     * violation that risks world corruption. This helper hands the edit to the server thread via
+     * {@code submit(...)} and waits for it, keeping the tool's synchronous return value while staying
+     * thread-safe.</p>
+     */
+    private <T> T onServerThread(final java.util.function.Supplier<T> action) {
+        if (server == null) {
+            return action.get(); // No server (shouldn't happen); run inline.
+        }
+        // Already on the server thread? Run directly to avoid a needless round-trip.
+        if (server.isSameThread()) {
+            return action.get();
+        }
+        try {
+            return server.submit(action).get();
+        } catch (final java.util.concurrent.ExecutionException e) {
+            final Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException(cause != null ? cause : e);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted while running on the server thread", e);
+        }
     }
 
     private void registerBuiltinTools() {
@@ -61,6 +97,7 @@ public final class NpcToolRegistry {
         tools.add(new SayTool());
         tools.add(new LookAroundTool());
         tools.add(new PerceiveTool());
+        tools.add(new ExploredLatticeTool());
         tools.add(new MineBlockTool());
         tools.add(new PlaceBlockTool());
         tools.add(new EatTool());
@@ -82,10 +119,16 @@ public final class NpcToolRegistry {
         tools.add(new LookAimTool());
         tools.add(new CaveExploreTool());
         tools.add(new FishingTool());
+        tools.add(new FarmTool());
+        tools.add(new TreeFarmTool());
+        tools.add(new FishSpotTool());
         tools.add(new SetGoalTool());
         tools.add(new TradeTool());
         tools.add(new RepairTool());
         tools.add(new FindResourceTool());
+        tools.add(new GroupProjectTool());
+        tools.add(new WorldKnowledgeTool());
+        tools.add(new RegionTool());
         tools.add(new SetPlanTool());
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
@@ -117,7 +160,31 @@ public final class NpcToolRegistry {
                     final JsonObject args = argumentsJson == null || argumentsJson.isEmpty()
                         ? new JsonObject()
                         : JsonParser.parseString(argumentsJson).getAsJsonObject();
-                    return tool.execute(args);
+                    if (tool instanceof TimedMiningTool miningTool) {
+                        final CompletableFuture<String> completion =
+                            onServerThread(() -> miningTool.executeAsync(args));
+                        if (server != null && server.isSameThread()) {
+                            return "Mining animation started; the result will be available after it finishes.";
+                        }
+                        try {
+                            return completion.get();
+                        } catch (final java.util.concurrent.ExecutionException e) {
+                            final Throwable cause = e.getCause();
+                            if (cause instanceof RuntimeException re) {
+                                throw re;
+                            }
+                            throw new RuntimeException(cause != null ? cause : e);
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException("Interrupted while waiting for mining to finish", e);
+                        }
+                    }
+                    // Run the tool on the SERVER THREAD. Many tools mutate the world (break/place
+                    // blocks, spawn entities), and Minecraft requires those changes to happen on the
+                    // server thread — doing them from the agent's background thread is a threading
+                    // violation that risks world corruption. Running every tool here keeps all world
+                    // edits safe; read-only tools are unaffected (they just run on the server thread).
+                    return onServerThread(() -> tool.execute(args));
                 } catch (final RuntimeException e) {
                     return "Error: " + e.getMessage();
                 }
@@ -128,6 +195,15 @@ public final class NpcToolRegistry {
             available.append(tool.name()).append(", ");
         }
         return "Error: unknown tool '" + name + "'. Available: " + available;
+    }
+
+    private static boolean isAllowedInspectionCommand(final String command) {
+        final String[] parts = command.trim().split("\\s+", 5);
+        return parts.length >= 4
+            && parts[0].equalsIgnoreCase("data")
+            && parts[1].equalsIgnoreCase("get")
+            && parts[2].equalsIgnoreCase("entity")
+            && parts[3].equals("@s");
     }
 
     // ---- Built-in tools ----
@@ -312,6 +388,10 @@ public final class NpcToolRegistry {
             // chat clean while still showing what the NPC said.
             com.example.aiplayer.network.NpcSpeechPacket.sendToTrackers(npc, message);
 
+            // Let other nearby NPCs hear it too, so they can respond (NPC-to-NPC conversation).
+            // Without this, an NPC's "say" only reaches players and other NPCs never learn about it.
+            NpcManager.hearNpcSpeech(npc, message);
+
             // Also broadcast to players within a reasonable range (chat fallback / for players who
             // prefer chat). Controlled by the "speechBubbles" config: when bubbles are on, we skip
             // the chat spam; when off, we fall back to chat-only.
@@ -388,7 +468,10 @@ public final class NpcToolRegistry {
         public String description() {
             return "Perceive your surroundings in detail, like looking at a scene: the blocks directly "
                 + "in front of you, the block you stand on, the light level, and nearby entities and "
-                + "players. Use this to understand what you are looking at before acting.";
+                + "players, plus a north-up 11x11 X/Z grid showing the nearest visible walkable surface within "
+                + GRID_VERTICAL_SCAN_RANGE + " blocks above or below each cell (relative Y; this is not a full 3D voxel map). "
+                + "Grid material symbols have a nearby legend with block names and tags; '?' means no confirmed "
+                + "visible surface, not empty space. Use this before choosing a route or acting.";
         }
 
         @Override
@@ -406,61 +489,94 @@ public final class NpcToolRegistry {
             final net.minecraft.world.level.Level level = npc.level();
             final StringBuilder sb = new StringBuilder();
             final int hunger = NpcData.getHunger(npc);
+            final WorldKnowledge sharedKnowledge = WorldKnowledge.load(server);
+            boolean knowledgeChanged = sharedKnowledge.revalidateNearby(level, feet, 24);
 
             // Position and facing.
             sb.append(String.format("You are at x=%d, y=%d, z=%d, facing %s.%n",
                 feet.getX(), feet.getY(), feet.getZ(), facing.getName()));
+            final NpcManager.NpcState movementState = NpcManager.getState(npc.getUUID());
+            if (movementState != null && movementState.walkTarget != null) {
+                final net.minecraft.core.BlockPos destination =
+                    net.minecraft.core.BlockPos.containing(movementState.walkTarget);
+                sb.append("Movement in progress toward (").append(destination.getX()).append(", ")
+                    .append(destination.getY()).append(", ").append(destination.getZ())
+                    .append("). The position above is your current location; don't issue another move ")
+                    .append("unless you intend to replace this destination.\n");
+                if (!movementState.walkWaterWaypoints.isEmpty()) {
+                    final net.minecraft.core.BlockPos waypoint =
+                        net.minecraft.core.BlockPos.containing(movementState.walkWaterWaypoints.peekFirst());
+                    sb.append("Following a detour; next waypoint is (").append(waypoint.getX()).append(", ")
+                        .append(waypoint.getY()).append(", ").append(waypoint.getZ()).append("), with ")
+                        .append(movementState.walkWaterWaypoints.size()).append(" route points remaining.\n");
+                }
+            }
 
             // Health and hunger (so the NPC knows its own survival state).
             sb.append(String.format("Health: %.1f/%.1f. Hunger: %d/20.%n",
                 npc.getHealth(), npc.getMaxHealth(), hunger));
             if (hunger <= 6) {
-                sb.append("You are HUNGRY — use the eat tool to eat food from your inventory.%n");
+                sb.append("You are HUNGRY — use the eat tool to eat food from your inventory.\n");
             }
 
             // Light level at the NPC's position.
             final int light = level.getRawBrightness(feet, 0);
-            sb.append("Light level: ").append(light).append("/15.%n");
+            sb.append("Light level: ").append(light).append("/15.\n");
 
             // The block the NPC stands on.
             final net.minecraft.core.BlockPos below = feet.below();
-            sb.append("You stand on: ").append(describeBlock(level.getBlockState(below))).append(".%n");
+            sb.append("You stand on: ").append(describeBlock(level.getBlockState(below))).append(".\n");
 
-            // Scan a wide cone in front of the NPC (multiple columns + foot and eye heights) out to
-            // 8 chunks, so it reliably spots trees/structures even when they're slightly off-center or
-            // only visible at eye level. Reports the notable blocks it sees, nearest first.
+            // The adjacent leg-level block can stop horizontal movement even when it falls below
+            // the normal eye-level sight line; report this immediate obstacle explicitly.
+            final net.minecraft.core.BlockPos directlyAhead = feet.relative(facing);
+            final net.minecraft.world.level.block.state.BlockState aheadState = level.getBlockState(directlyAhead);
+            if (!aheadState.isAir() && !aheadState.getCollisionShape(level, directlyAhead).isEmpty()) {
+                sb.append("Immediate path obstacle at leg level directly ahead: ")
+                    .append(describeBlock(aheadState)).append(" at (")
+                    .append(directlyAhead.getX()).append(", ").append(directlyAhead.getY()).append(", ")
+                    .append(directlyAhead.getZ())
+                    .append("). It blocks walking forward; jump over it if the space above is clear, or route around it.\n");
+            }
+
+            // Report only nearby blocks with an unobstructed line of sight; never claim to see
+            // resources through walls or across the whole chunk.
             sb.append("In front of you: ");
             boolean foundAnything = false;
             int reported = 0;
-            final int maxViewDistance = 128; // 8 chunks
-            // Scan a few columns across (left/center/right) and two heights (feet, eyes) so a tree
-            // trunk or wall isn't missed by a single-pixel ray.
+            final int maxViewDistance = 16;
             final net.minecraft.core.Direction left = facing.getClockWise();
             final net.minecraft.core.Direction right = facing.getCounterClockWise();
-            for (int dist = 1; dist <= maxViewDistance && reported < 8; dist++) {
-                // Three columns: center, left, right (offset by the side directions).
+            for (int dist = 1; dist <= maxViewDistance && reported < 12; dist++) {
                 for (final net.minecraft.core.BlockPos base : new net.minecraft.core.BlockPos[] {
                         feet.relative(facing, dist),
                         feet.relative(facing, dist).relative(left),
                         feet.relative(facing, dist).relative(right)}) {
-                    // Two heights: at the NPC's feet and at eye level (above).
                     for (final net.minecraft.core.BlockPos pos : new net.minecraft.core.BlockPos[] {
-                            base, base.above()}) {
+                            base.below(), base, base.above(), base.above(2)}) {
                         final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
-                        if (!state.isAir()) {
-                            if (reported < 8) {
-                                sb.append(describeBlock(state)).append(" at distance ").append(dist).append("; ");
-                                foundAnything = true;
-                                reported++;
+                        if (!state.isAir() && hasLineOfSight(level, pos)) {
+                            sb.append(describeBlock(state)).append(" at (").append(pos.getX()).append(", ")
+                                .append(pos.getY()).append(", ").append(pos.getZ()).append("), distance ")
+                                .append(dist).append("; ");
+                            foundAnything = true;
+                            reported++;
+                            if (reported >= 12) {
+                                break;
                             }
                         }
+                    }
+                    if (reported >= 12) {
+                        break;
                     }
                 }
             }
             if (!foundAnything) {
-                sb.append("nothing solid in view ahead (open space up to 8 chunks); ");
+                sb.append("no nearby visible blocks ahead; ");
             }
-            sb.append("%n");
+            sb.append('\n');
+
+            appendLocalWalkGrid(sb, level, feet);
 
             // Nearby entities (excluding the NPC itself), scanned a wide radius so it can spot players,
             // mobs, and other AI at a distance.
@@ -478,12 +594,358 @@ public final class NpcToolRegistry {
             if (entityCount == 0) {
                 sb.append("(none)");
             }
-            sb.append("%n");
+            sb.append('\n');
 
             // Inventory summary, so the NPC can see what it actually has (food, materials, etc.).
-            sb.append("Your inventory: ").append(describeInventory()).append("%n");
+            sb.append("Your inventory: ").append(describeInventory()).append('\n');
 
+            if (npc.isInWater()) {
+                int waterDepth = 0;
+                for (int dy = 0; dy < 8; dy++) {
+                    if (level.getFluidState(feet.below(dy)).is(net.minecraft.tags.FluidTags.WATER)) {
+                        waterDepth++;
+                    } else {
+                        break;
+                    }
+                }
+                if (waterDepth >= 3) {
+                    final String dimension = level.dimension().identifier().toString();
+                    final String npcName = npc.getCustomName() != null
+                        ? npc.getCustomName().getString() : "NPC";
+                    knowledgeChanged |= sharedKnowledge.addRecord(new WorldKnowledge.LocationRecord(
+                        WorldKnowledge.CATEGORY_HAZARD, "deep water", dimension, feet, npcName, ""));
+                }
+            }
+            if (knowledgeChanged) {
+                WorldKnowledge.save(server, sharedKnowledge);
+            }
             return sb.toString();
+        }
+
+        private void appendLocalWalkGrid(final StringBuilder output,
+                                         final net.minecraft.world.level.Level level,
+                                         final net.minecraft.core.BlockPos feet) {
+            final int gridRadius = 5;
+            final WalkGridCell[][] cells = new WalkGridCell[gridRadius * 2 + 1][gridRadius * 2 + 1];
+            final java.util.Map<net.minecraft.world.level.block.Block, Integer> frequencies =
+                new java.util.HashMap<>();
+            final java.util.Map<net.minecraft.world.level.block.Block, net.minecraft.world.level.block.state.BlockState> samples =
+                new java.util.HashMap<>();
+            for (int dz = -gridRadius; dz <= gridRadius; dz++) {
+                for (int dx = -gridRadius; dx <= gridRadius; dx++) {
+                    if (dx == 0 && dz == 0) {
+                        cells[dz + gridRadius][dx + gridRadius] = new WalkGridCell("@", null, 0, false);
+                        continue;
+                    }
+                    final WalkGridCell cell = describeWalkGridCell(level, feet, dx, dz);
+                    cells[dz + gridRadius][dx + gridRadius] = cell;
+                    if (cell.material() != null) {
+                        final net.minecraft.world.level.block.Block block = cell.material().getBlock();
+                        frequencies.merge(block, 1, Integer::sum);
+                        samples.putIfAbsent(block, cell.material());
+                    }
+                }
+            }
+            final java.util.Map<net.minecraft.core.BlockPos, NpcSpatialMemory.Cell> observedCells =
+                new java.util.LinkedHashMap<>();
+            for (int dz = -gridRadius; dz <= gridRadius; dz++) {
+                for (int dx = -gridRadius; dx <= gridRadius; dx++) {
+                    if (dx == 0 && dz == 0) {
+                        continue;
+                    }
+                    final WalkGridCell cell = cells[dz + gridRadius][dx + gridRadius];
+                    if (cell.fixedSymbol() != null && cell.fixedSymbol().startsWith("!")) {
+                        final net.minecraft.core.BlockPos lavaCandidate = feet.offset(dx, cell.height(), dz);
+                        final net.minecraft.core.BlockPos lavaPos =
+                            level.getFluidState(lavaCandidate).is(net.minecraft.tags.FluidTags.LAVA)
+                                ? lavaCandidate : lavaCandidate.above();
+                        observedCells.put(lavaPos,
+                            new NpcSpatialMemory.Cell("minecraft:lava", NpcSpatialMemory.CellKind.LAVA, 0));
+                    } else if (cell.fixedSymbol() != null && cell.fixedSymbol().startsWith("~")) {
+                        observedCells.put(feet.offset(dx, cell.height(), dz),
+                            new NpcSpatialMemory.Cell("minecraft:water", NpcSpatialMemory.CellKind.WATER, 0));
+                    } else if (cell.material() != null) {
+                        final net.minecraft.core.BlockPos observedPos = cell.blocked()
+                            ? feet.offset(dx, 0, dz)
+                            : feet.offset(dx, cell.height() - 1, dz);
+                        final String blockId = net.minecraft.core.registries.BuiltInRegistries.BLOCK
+                            .getKey(cell.material().getBlock()).toString();
+                        observedCells.put(observedPos, new NpcSpatialMemory.Cell(blockId,
+                            cell.blocked() ? NpcSpatialMemory.CellKind.OBSTACLE : NpcSpatialMemory.CellKind.SURFACE,
+                            0));
+                    }
+                }
+            }
+            NpcSpatialMemory.observe(server, npc, observedCells);
+
+            final java.util.List<net.minecraft.world.level.block.Block> materials =
+                new java.util.ArrayList<>(frequencies.keySet());
+            materials.sort(java.util.Comparator
+                .<net.minecraft.world.level.block.Block>comparingInt(frequencies::get).reversed()
+                .thenComparing(block -> net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).toString()));
+            final java.util.Map<net.minecraft.world.level.block.Block, Character> palette = new java.util.HashMap<>();
+            final int paletteSize = Math.min(GRID_MATERIAL_LIMIT, GRID_MATERIAL_SYMBOLS.length());
+            final NpcManager.NpcState perceptionState = NpcManager.getState(npc.getUUID());
+            final java.util.Map<net.minecraft.resources.Identifier, Character> storedSymbols =
+                perceptionState == null ? new java.util.LinkedHashMap<>() : perceptionState.gridMaterialSymbols;
+            final java.util.Map<net.minecraft.resources.Identifier, Integer> misses =
+                perceptionState == null ? new java.util.HashMap<>() : perceptionState.gridMaterialMisses;
+            final java.util.Set<net.minecraft.resources.Identifier> activeIds = new java.util.HashSet<>();
+            for (int i = 0; i < Math.min(paletteSize, materials.size()); i++) {
+                activeIds.add(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(materials.get(i)));
+            }
+            for (final net.minecraft.resources.Identifier oldId :
+                    new java.util.ArrayList<>(storedSymbols.keySet())) {
+                if (activeIds.contains(oldId)) {
+                    misses.remove(oldId);
+                } else if (misses.merge(oldId, 1, Integer::sum) >= 3) {
+                    storedSymbols.remove(oldId);
+                    misses.remove(oldId);
+                }
+            }
+            final java.util.Set<Character> usedSymbols = new java.util.HashSet<>(storedSymbols.values());
+            for (int i = 0; i < Math.min(paletteSize, materials.size()); i++) {
+                final net.minecraft.world.level.block.Block block = materials.get(i);
+                final net.minecraft.resources.Identifier id =
+                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block);
+                Character symbol = storedSymbols.get(id);
+                if (symbol == null && storedSymbols.size() < paletteSize) {
+                    for (int candidate = 0; candidate < GRID_MATERIAL_SYMBOLS.length(); candidate++) {
+                        final char available = GRID_MATERIAL_SYMBOLS.charAt(candidate);
+                        if (!usedSymbols.contains(available)) {
+                            symbol = available;
+                            storedSymbols.put(id, symbol);
+                            usedSymbols.add(symbol);
+                            break;
+                        }
+                    }
+                }
+                if (symbol != null) {
+                    palette.put(block, symbol);
+                }
+            }
+
+            output.append("Nearby walk-surface grid (11x11 X/Z; north is top; each cell shows the nearest visible ")
+                .append("walkable surface found within Y +/-").append(GRID_VERTICAL_SCAN_RANGE)
+                .append(" of your feet; ? means unknown/occluded):\n");
+            output.append("      ");
+            for (int dx = -gridRadius; dx <= gridRadius; dx++) {
+                output.append(String.format("%-4s", "x" + (dx > 0 ? "+" : "") + dx));
+            }
+            output.append('\n');
+            for (int dz = -gridRadius; dz <= gridRadius; dz++) {
+                output.append("z").append(String.format("%+d", dz)).append(" ");
+                for (int dx = -gridRadius; dx <= gridRadius; dx++) {
+                    output.append(String.format("%-4s",
+                        describeWalkGridCell(cells[dz + gridRadius][dx + gridRadius], palette)));
+                }
+                output.append('\n');
+            }
+            output.append("Grid legend: @ you; ~ water; ! lava; ? unknown; a = exact surface block; "
+                + "#a = obstacle of material a; * = unmapped material. Height is relative; changes over 1 need a route. "
+                + "Up to 32 common materials have symbols; a symbol is reclaimed after three observations outside the active palette.\n");
+            for (final net.minecraft.world.level.block.Block block : materials) {
+                if (!palette.containsKey(block)) {
+                    continue;
+                }
+                final net.minecraft.world.level.block.state.BlockState sample = samples.get(block);
+                final net.minecraft.resources.Identifier id =
+                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block);
+                output.append("Palette ").append(palette.get(block)).append(" = ")
+                    .append(describeBlock(sample)).append(" [").append(id).append("; tags=")
+                    .append(describeGridTags(sample)).append("]\n");
+            }
+            final java.util.List<String> overflowNames = new java.util.ArrayList<>();
+            for (final net.minecraft.world.level.block.Block block : materials) {
+                if (!palette.containsKey(block) && overflowNames.size() < 8) {
+                    overflowNames.add(describeBlock(samples.get(block)));
+                }
+            }
+            final int overflowCount = materials.size() - palette.size();
+            if (overflowCount > 0) {
+                final String suffix = overflowCount > overflowNames.size()
+                    ? ", and " + (overflowCount - overflowNames.size()) + " more"
+                    : "";
+                output.append("Unmapped nearby materials (").append(overflowCount)
+                    .append(" use * or #*): ").append(String.join(", ", overflowNames))
+                    .append(suffix).append(".\n");
+            }
+            output.append("End walk-surface grid.\n");
+            appendRememberedLattice(output, feet);
+        }
+
+        private void appendRememberedLattice(final StringBuilder output,
+                                             final net.minecraft.core.BlockPos feet) {
+            final String dimension = npc.level().dimension().identifier().toString();
+            final java.util.List<NpcSpatialMemory.LocatedCell> localCells =
+                NpcSpatialMemory.nearby(npc.getUUID(), dimension, feet, 16, 4096);
+            final java.util.Map<String, NpcSpatialMemory.LocatedCell> nearestByColumn = new java.util.HashMap<>();
+            for (final NpcSpatialMemory.LocatedCell cell : localCells) {
+                final int dx = cell.pos().getX() - feet.getX();
+                final int dz = cell.pos().getZ() - feet.getZ();
+                if (Math.abs(dx) > 5 || Math.abs(dz) > 5) {
+                    continue;
+                }
+                final int relativeHeight = cell.cell().kind() == NpcSpatialMemory.CellKind.SURFACE
+                    ? cell.pos().getY() + 1 - feet.getY()
+                    : cell.pos().getY() - feet.getY();
+                if (Math.abs(relativeHeight) > GRID_VERTICAL_SCAN_RANGE) {
+                    continue;
+                }
+                final String column = dx + "," + dz;
+                final NpcSpatialMemory.LocatedCell existing = nearestByColumn.get(column);
+                final int existingHeight = existing == null ? Integer.MAX_VALUE
+                    : existing.cell().kind() == NpcSpatialMemory.CellKind.SURFACE
+                        ? existing.pos().getY() + 1 - feet.getY()
+                        : existing.pos().getY() - feet.getY();
+                if (existing == null || Math.abs(relativeHeight) < Math.abs(existingHeight)
+                        || (Math.abs(relativeHeight) == Math.abs(existingHeight)
+                            && cell.cell().observedTick() > existing.cell().observedTick())) {
+                    nearestByColumn.put(column, cell);
+                }
+            }
+            output.append("Remembered 3D lattice: ")
+                .append(NpcSpatialMemory.cellCount(npc.getUUID(), dimension))
+                .append(" observed cells in this NPC's rolling eight-chunk cache; only confirmed cells from ")
+                .append("11x11 walk-grid scans are stored. Shared maps merge only while AI Players occupy ")
+                .append("the same chunk. This is cached geometry, not current visibility.\n")
+                .append("Remembered lattice grid (11x11 X/Z; nearest cached cell within Y +/-")
+                .append(GRID_VERTICAL_SCAN_RANGE).append("; ? means never observed):\n")
+                .append("      ");
+            for (int dx = -5; dx <= 5; dx++) {
+                output.append(String.format("%-4s", "x" + (dx > 0 ? "+" : "") + dx));
+            }
+            output.append('\n');
+            for (int dz = -5; dz <= 5; dz++) {
+                output.append("z").append(String.format("%+d", dz)).append(" ");
+                for (int dx = -5; dx <= 5; dx++) {
+                    if (dx == 0 && dz == 0) {
+                        output.append(String.format("%-4s", "@"));
+                        continue;
+                    }
+                    final NpcSpatialMemory.LocatedCell cell = nearestByColumn.get(dx + "," + dz);
+                    if (cell == null) {
+                        output.append(String.format("%-4s", "?"));
+                        continue;
+                    }
+                    final int relativeHeight = cell.cell().kind() == NpcSpatialMemory.CellKind.SURFACE
+                        ? cell.pos().getY() + 1 - feet.getY()
+                        : cell.pos().getY() - feet.getY();
+                    final String marker = switch (cell.cell().kind()) {
+                        case SURFACE -> "s" + signedHeight(relativeHeight);
+                        case OBSTACLE -> "#";
+                        case WATER -> "~";
+                        case LAVA -> "!" + signedHeight(relativeHeight);
+                    };
+                    output.append(String.format("%-4s", marker));
+                }
+                output.append('\n');
+            }
+            output.append("Lattice legend: s = remembered walkable surface; # = obstacle; ~ = water; ! = lava; ")
+                .append("height is relative to you. Exact block IDs and coordinates:\n");
+            final java.util.List<NpcSpatialMemory.LocatedCell> nearby =
+                NpcSpatialMemory.nearby(npc.getUUID(), dimension, feet, 16, 12);
+            for (final NpcSpatialMemory.LocatedCell cell : nearby) {
+                output.append("Lattice cell: ").append(cell.cell().kind().name().toLowerCase())
+                    .append(' ').append(cell.cell().blockId()).append(" at (")
+                    .append(cell.pos().getX()).append(", ").append(cell.pos().getY()).append(", ")
+                    .append(cell.pos().getZ()).append(")\n");
+            }
+            output.append("End remembered 3D lattice.\n");
+        }
+
+        private String describeWalkGridCell(final WalkGridCell cell,
+                                            final java.util.Map<net.minecraft.world.level.block.Block, Character> palette) {
+            if (cell.fixedSymbol() != null) {
+                return cell.fixedSymbol();
+            }
+            final Character symbol = palette.get(cell.material().getBlock());
+            final char materialSymbol = symbol == null ? '*' : symbol;
+            return (cell.blocked() ? "#" : "") + materialSymbol
+                + (cell.blocked() ? "" : signedHeight(cell.height()));
+        }
+
+        private WalkGridCell describeWalkGridCell(final net.minecraft.world.level.Level level,
+                                                  final net.minecraft.core.BlockPos feet,
+                                                  final int dx, final int dz) {
+            for (int height = 0; height <= GRID_VERTICAL_SCAN_RANGE; height++) {
+                for (final int delta : height == 0 ? new int[] {0} : new int[] {height, -height}) {
+                    final net.minecraft.core.BlockPos candidateFeet = feet.offset(dx, delta, dz);
+                    final net.minecraft.core.BlockPos support = candidateFeet.below();
+                    final net.minecraft.world.level.block.state.BlockState supportState = level.getBlockState(support);
+                    final net.minecraft.world.level.block.state.BlockState feetState = level.getBlockState(candidateFeet);
+                    final net.minecraft.world.level.block.state.BlockState headState = level.getBlockState(candidateFeet.above());
+
+                    if (feetState.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)
+                            || headState.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) {
+                        if (hasLineOfSight(level, support)) {
+                            return new WalkGridCell("!" + signedHeight(delta), null, delta, false);
+                        }
+                        continue;
+                    }
+                    if (supportState.getCollisionShape(level, support).isEmpty()
+                            || !feetState.getCollisionShape(level, candidateFeet).isEmpty()
+                            || !headState.getCollisionShape(level, candidateFeet.above()).isEmpty()
+                            || !hasLineOfSight(level, support)) {
+                        continue;
+                    }
+
+                    if (feetState.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) {
+                        return new WalkGridCell("~", null, delta, false);
+                    }
+                    return new WalkGridCell(null, supportState, delta, false);
+                }
+            }
+
+            final net.minecraft.core.BlockPos sameLevel = feet.offset(dx, 0, dz);
+            final net.minecraft.world.level.block.state.BlockState obstacle = level.getBlockState(sameLevel);
+            if (!obstacle.getCollisionShape(level, sameLevel).isEmpty()
+                    && hasLineOfSight(level, sameLevel)) {
+                return new WalkGridCell(null, obstacle, 0, true);
+            }
+            if (level.getFluidState(sameLevel).is(net.minecraft.tags.FluidTags.WATER)
+                    && hasLineOfSight(level, sameLevel)) {
+                return new WalkGridCell("~?", null, 0, false);
+            }
+            return new WalkGridCell("?", null, 0, false);
+        }
+
+        private String describeGridTags(final net.minecraft.world.level.block.state.BlockState state) {
+            final java.util.List<String> tags = new java.util.ArrayList<>();
+            if (state.is(net.minecraft.tags.BlockTags.LOGS)) {
+                tags.add("logs");
+            }
+            if (state.is(net.minecraft.tags.BlockTags.LEAVES)) {
+                tags.add("leaves");
+            }
+            if (state.is(net.minecraft.tags.BlockTags.PLANKS)) {
+                tags.add("planks");
+            }
+            if (state.is(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD)) {
+                tags.add("base_stone_overworld");
+            }
+            if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_AXE)) {
+                tags.add("mineable_with_axe");
+            }
+            if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_PICKAXE)) {
+                tags.add("mineable_with_pickaxe");
+            }
+            if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_SHOVEL)) {
+                tags.add("mineable_with_shovel");
+            }
+            if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_HOE)) {
+                tags.add("mineable_with_hoe");
+            }
+            return tags.isEmpty() ? "none of the tracked terrain/tool tags" : String.join(",", tags);
+        }
+
+        private String signedHeight(final int height) {
+            return height == 0 ? "0" : height > 0 ? "+" + height : Integer.toString(height);
+        }
+
+        private boolean hasLineOfSight(final net.minecraft.world.level.Level level,
+                                       final net.minecraft.core.BlockPos target) {
+            return NpcToolRegistry.this.hasLineOfSight(level, npc, target);
         }
 
         /** Builds a compact human-readable summary of the NPC's inventory contents. */
@@ -518,7 +980,82 @@ public final class NpcToolRegistry {
      * dropping its resources into the NPC's inventory. This is how the NPC gathers materials
      * (e.g. mining wood to build with).
      */
-    private final class MineBlockTool implements Tool {
+    private final class ExploredLatticeTool implements Tool {
+        @Override
+        public String name() {
+            return "explored_lattice";
+        }
+
+        @Override
+        public String description() {
+            return "Query your runtime-only 3D terrain memory. It contains only confirmed surface, obstacle, "
+                + "water, and lava cells seen by your 11x11 walk-grid scans; maps are shared with AI Players "
+                + "only while they are in the same chunk, and cells expire beyond eight chunks. Query a "
+                + "radius around your position or explicit coordinates; this does not scan new terrain.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            for (final String coordinate : new String[] {"x", "y", "z"}) {
+                final JsonObject property = new JsonObject();
+                property.addProperty("type", "integer");
+                property.addProperty("description", "Optional query center; provide x, y, and z together.");
+                properties.add(coordinate, property);
+            }
+            final JsonObject radius = new JsonObject();
+            radius.addProperty("type", "integer");
+            radius.addProperty("description", "Search radius in blocks (default 16, maximum 128).");
+            properties.add("radius", radius);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final boolean hasX = arguments.has("x");
+            final boolean hasY = arguments.has("y");
+            final boolean hasZ = arguments.has("z");
+            final int coordinateCount = (hasX ? 1 : 0) + (hasY ? 1 : 0) + (hasZ ? 1 : 0);
+            if (coordinateCount != 0 && coordinateCount != 3) {
+                return "Error: provide all of x, y, and z, or omit all three to query around your current position.";
+            }
+            final int radius = arguments.has("radius") ? arguments.get("radius").getAsInt() : 16;
+            if (radius < 1 || radius > 128) {
+                return "Error: radius must be between 1 and 128 blocks.";
+            }
+            final net.minecraft.core.BlockPos center = hasX
+                ? new net.minecraft.core.BlockPos(
+                    arguments.get("x").getAsInt(), arguments.get("y").getAsInt(), arguments.get("z").getAsInt())
+                : npc.blockPosition();
+            final String dimension = npc.level().dimension().identifier().toString();
+            final int total = NpcSpatialMemory.countWithin(npc.getUUID(), dimension, center, radius);
+            if (total == 0) {
+                return "No explored lattice cells are remembered within " + radius + " blocks of ("
+                    + center.getX() + ", " + center.getY() + ", " + center.getZ()
+                    + "). Use perceive to scan the current 11x11 area.";
+            }
+            final java.util.List<NpcSpatialMemory.LocatedCell> cells =
+                NpcSpatialMemory.nearby(npc.getUUID(), dimension, center, radius, 64);
+            final StringBuilder result = new StringBuilder("Remembered lattice cells within ")
+                .append(radius).append(" blocks in ").append(dimension).append(" (")
+                .append(total).append(" total; showing ").append(cells.size())
+                .append("). These are past observations, not a live scan:\n");
+            for (final NpcSpatialMemory.LocatedCell cell : cells) {
+                final long age = Math.max(0, server.getTickCount() - cell.cell().observedTick());
+                result.append("- ").append(cell.cell().kind().name().toLowerCase()).append(' ')
+                    .append(cell.cell().blockId()).append(" at (").append(cell.pos().getX()).append(", ")
+                    .append(cell.pos().getY()).append(", ").append(cell.pos().getZ()).append("), observed ")
+                    .append(age).append(" ticks ago\n");
+            }
+            return result.toString();
+        }
+    }
+
+    private final class MineBlockTool implements TimedMiningTool {
         @Override
         public String name() {
             return "mine_block";
@@ -526,9 +1063,9 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Mine (break) the block directly in front of you and collect its drops into your "
-                + "inventory. Use this to gather materials like wood, stone, or dirt. You can mine the "
-                + "block you face, or one to your left/right/above/below.";
+            return "Mine one visible block and collect its drops. Face the block and walk to a safe nearby "
+                + "position first if it is more than one block horizontally away. You can target the block "
+                + "in front, left, right, above, below, or give its coordinates.";
         }
 
         @Override
@@ -570,7 +1107,7 @@ public final class NpcToolRegistry {
         }
 
         @Override
-        public String execute(final JsonObject arguments) {
+        public CompletableFuture<String> executeAsync(final JsonObject arguments) {
             final net.minecraft.world.level.Level level = npc.level();
             final net.minecraft.core.BlockPos feet = npc.blockPosition();
             final net.minecraft.core.Direction facing = npc.getDirection();
@@ -582,55 +1119,58 @@ public final class NpcToolRegistry {
             } else {
                 final String dirArg = arguments.has("direction") ? arguments.get("direction").getAsString().toLowerCase() : "front";
                 switch (dirArg) {
-                    case "left" -> target = feet.relative(facing.getClockWise());
-                    case "right" -> target = feet.relative(facing.getCounterClockWise());
+                    case "left" -> target = findVisibleAdjacentBlock(level, feet, facing.getClockWise());
+                    case "right" -> target = findVisibleAdjacentBlock(level, feet, facing.getCounterClockWise());
                     case "up" -> target = feet.relative(net.minecraft.core.Direction.UP);
                     case "down" -> target = feet.relative(net.minecraft.core.Direction.DOWN);
                     case "below" -> target = feet.below();
-                    default -> target = feet.relative(facing); // front
+                    default -> target = findVisibleAdjacentBlock(level, feet, facing);
                 }
             }
 
             final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(target);
             if (state.isAir()) {
-                return "There is no block to mine at that position (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+                return CompletableFuture.completedFuture("There is no block to mine at that position (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").");
+            }
+            if (target.equals(feet.below())) {
+                return CompletableFuture.completedFuture("Blocked: that block supports your feet. Do not dig straight down; move beside the block and mine horizontally instead.");
             }
 
-            final String blockName = state.getBlock().getName().getString();
-            // Break the block and drop its resources; collect the drops into the NPC's inventory.
-            final boolean broke = level.destroyBlock(target, true, npc, 0);
-            if (!broke) {
-                return "Failed to mine the " + blockName + ".";
+            final String owner = NpcManager.getTerritoryOwner(level, target, npc.getUUID());
+            if (owner != null) {
+                return CompletableFuture.completedFuture("Blocked: (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                    + ") is part of " + owner + "'s territory (their home or build). Pick a different spot.");
+            }
+            if (!NpcToolRegistry.this.hasLineOfSight(level, npc, target)) {
+                return CompletableFuture.completedFuture("You cannot see that block clearly; a solid block is in the way. Move around it and try again.");
+            }
+            final String approachResult = approachBlockForMining(target);
+            if (approachResult != null) {
+                return CompletableFuture.completedFuture(approachResult);
             }
 
-            // Mining costs exhaustion (vanilla: 0.005 per block), which drains hunger over time.
-            NpcData.addExhaustion(npc, 0.005F);
+            equipMiningTool(state);
+            return NpcManager.beginMining(npc, target, false, null, 2, 5);
+        }
 
-            // Gather the dropped items into the NPC's inventory.
-            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(2.0, 2.0, 2.0);
-            int collected = 0;
-            for (final net.minecraft.world.entity.item.ItemEntity itemEntity :
-                    level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area, e -> !e.isRemoved())) {
-                final net.minecraft.world.item.ItemStack stack = itemEntity.getItem();
-                if (stack.isEmpty()) {
-                    continue;
+        @Override
+        public String execute(final JsonObject arguments) {
+            return "Mining must be started through the timed mining dispatcher.";
+        }
+
+        private net.minecraft.core.BlockPos findVisibleAdjacentBlock(final net.minecraft.world.level.Level level,
+                                                                       final net.minecraft.core.BlockPos feet,
+                                                                       final net.minecraft.core.Direction direction) {
+            final int[] verticalOffsets = {1, 0, 2, -1};
+            for (final int verticalOffset : verticalOffsets) {
+                final net.minecraft.core.BlockPos candidate =
+                    feet.relative(direction).offset(0, verticalOffset, 0);
+                if (!level.getBlockState(candidate).isAir()
+                        && NpcToolRegistry.this.hasLineOfSight(level, npc, candidate)) {
+                    return candidate;
                 }
-                final int leftover = NpcData.addItem(npc, stack);
-                if (leftover <= 0) {
-                    itemEntity.discard();
-                    collected++;
-                } else if (leftover < stack.getCount()) {
-                    itemEntity.setItem(stack.copyWithCount(leftover));
-                    collected++;
-                }
             }
-
-            if (npc.level().getServer() != null) {
-                NpcFileStorage.save(npc.level().getServer(), npc);
-            }
-            // Practice makes perfect: mining improves the NPC's mining skill.
-            NpcData.addSkillXp(npc, NpcData.SKILL_MINING, 5);
-            return "Mined the " + blockName + " and collected " + collected + " item stack(s).";
+            return feet.relative(direction);
         }
     }
 
@@ -728,10 +1268,6 @@ public final class NpcToolRegistry {
                 return "You do not have " + blockArg + " in your inventory. Gather it first (e.g. by mining).";
             }
 
-            final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, foundSlot);
-            stack.shrink(1);
-            NpcData.setItem(npc, foundSlot, stack);
-
             // Determine the placement position: absolute coordinates if x/y/z are all given, otherwise
             // relative to the NPC (front/left/right/up/down/below).
             final net.minecraft.world.level.Level level = npc.level();
@@ -768,10 +1304,28 @@ public final class NpcToolRegistry {
                     + (int) reach + " blocks) and try again — use the move tool to walk toward it.";
             }
 
-            final boolean placed = level.setBlock(target, block.defaultBlockState(), 3, 512);
+            // Territory protection: don't build inside another AI Player's home or structure, so NPCs
+            // stop overwriting / crowding out each other's builds.
+            final String owner = NpcManager.getTerritoryOwner(level, target, npc.getUUID());
+            if (owner != null) {
+                return "Blocked: (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                    + ") is inside " + owner + "'s territory (their home or build). Build somewhere else.";
+            }
+
+            final net.minecraft.world.level.block.state.BlockState placementState = block.defaultBlockState();
+            final String obstruction = placementObstruction(level, target, placementState);
+            if (obstruction != null) {
+                return obstruction;
+            }
+
+            final boolean placed = level.setBlock(target, placementState, 3, 512);
             if (!placed) {
                 return "Failed to place the block at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
             }
+
+            final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, foundSlot);
+            stack.shrink(1);
+            NpcData.setItem(npc, foundSlot, stack);
 
             // Remember where the NPC is building: if it hasn't recorded a home yet, this placement
             // becomes its home (so it can always find its way back to what it's building).
@@ -893,10 +1447,9 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Move yourself: walk forward, backward, left, or right, and/or turn to face a "
-                + "direction. Use this to reposition — e.g. step back from a ledge, walk toward a "
-                + "tree to gather wood, or reach a build site. You can combine a walk direction with "
-                + "a turn in one call.";
+            return "Walk or turn. Walking is asynchronous: the result reports your destination, not "
+                + "arrival. Wait for the movement to finish and check perceive before choosing another "
+                + "move. Use replace_target=true only when you intend to change an active route.";
         }
 
         @Override
@@ -926,6 +1479,14 @@ public final class NpcToolRegistry {
             steps.addProperty("type", "integer");
             steps.addProperty("description", "Optional: how many steps to walk (default 1, max 8). Used for short relative moves.");
             properties.add("steps", steps);
+            final JsonObject throughWater = new JsonObject();
+            throughWater.addProperty("type", "boolean");
+            throughWater.addProperty("description", "Optional: set true only when you intentionally want to cross or enter water. Defaults to false.");
+            properties.add("through_water", throughWater);
+            final JsonObject replaceTarget = new JsonObject();
+            replaceTarget.addProperty("type", "boolean");
+            replaceTarget.addProperty("description", "Optional: replace an active movement destination. Defaults to false.");
+            properties.add("replace_target", replaceTarget);
 
             // Optional absolute destination for long-distance point-to-point travel: walk to (to_x,
             // to_y, to_z) anywhere within ~8 chunks. The NPC walks there smoothly across turns.
@@ -954,6 +1515,8 @@ public final class NpcToolRegistry {
             final String turn = arguments.has("turn") ? arguments.get("turn").getAsString().toLowerCase() : "";
             final int steps = arguments.has("steps") ? Math.max(1, Math.min(8, arguments.get("steps").getAsInt())) : 1;
             final boolean hasDestination = arguments.has("to_x") && arguments.has("to_y") && arguments.has("to_z");
+            final boolean throughWater = arguments.has("through_water") && arguments.get("through_water").getAsBoolean();
+            final boolean replaceTarget = arguments.has("replace_target") && arguments.get("replace_target").getAsBoolean();
 
             if (walk.isEmpty() && turn.isEmpty() && !hasDestination) {
                 return "Error: provide at least one of 'walk' (forward/backward/left/right), 'turn' "
@@ -965,8 +1528,8 @@ public final class NpcToolRegistry {
                 final float yaw = switch (turn) {
                     case "north" -> 180.0F;
                     case "south" -> 0.0F;
-                    case "east" -> 90.0F;
-                    case "west" -> 270.0F;
+                    case "east" -> 270.0F;
+                    case "west" -> 90.0F;
                     default -> npc.getYRot();
                 };
                 npc.setYRot(yaw);
@@ -975,28 +1538,55 @@ public final class NpcToolRegistry {
             }
 
             final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+            if ((!walk.isEmpty() || hasDestination) && state == null) {
+                return "Error: movement state is unavailable; no walk was started.";
+            }
+            if (walk.isEmpty() && !hasDestination) {
+                return "Turned to face " + npc.getDirection().getName() + " at "
+                    + npc.blockPosition().toShortString() + ".";
+            }
 
             // Point-to-point travel: walk to an absolute destination (anywhere within ~8 chunks). The
             // NPC walks there smoothly across turns; the tick budget scales with the distance.
-            if (hasDestination && state != null) {
+            if (hasDestination) {
                 final net.minecraft.core.BlockPos dest = new net.minecraft.core.BlockPos(
                     arguments.get("to_x").getAsInt(), arguments.get("to_y").getAsInt(), arguments.get("to_z").getAsInt());
+                if (state.walkTarget != null && !replaceTarget) {
+                    return movementInProgress(state);
+                }
                 final double distance = npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(dest));
                 if (distance > 128) {
                     return "That destination (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
                         + ") is too far away (over 8 chunks). Pick something closer.";
                 }
-                state.walkTarget = net.minecraft.world.phys.Vec3.atCenterOf(dest);
+                final net.minecraft.world.phys.Vec3 target = net.minecraft.world.phys.Vec3.atCenterOf(dest);
+                final boolean crossesWater = !throughWater && NpcManager.pathCrossesWater(npc, target);
+                final boolean blockedByTerrain = NpcManager.pathCrossesBlockCollision(npc, target);
+                final boolean needsRoute = crossesWater || blockedByTerrain;
+                final java.util.List<net.minecraft.world.phys.Vec3> route =
+                    needsRoute ? NpcManager.findDryRoute(npc, target) : null;
+                if (needsRoute && route == null) {
+                    return "No safe supported route to that destination: the direct path crosses water or a solid obstacle. "
+                        + "Do not repeat this destination; inspect perceive and choose a reachable waypoint.";
+                }
+                state.walkTarget = target;
+                state.walkWaterWaypoints.clear();
+                if (route != null) {
+                    state.walkWaterWaypoints.addAll(route);
+                }
+                state.walkThroughWater = throughWater;
                 // Budget: ~4 ticks per block of distance, plus slack for terrain.
-                state.walkStepsRemaining = (int) (distance * 4) + 40;
+                state.walkStepsRemaining = Math.max((int) (distance * 4) + 40,
+                    route == null ? 0 : route.size() * 4 + 20);
                 state.walkTickCounter = 0;
                 // Face the destination.
                 final float yaw = (float) (Math.toDegrees(Math.atan2(-(dest.getX() - npc.getX()), -(dest.getZ() - npc.getZ()))));
                 npc.setYRot(yaw);
                 npc.setYBodyRot(yaw);
                 npc.setYHeadRot(yaw);
-                return "Walking to (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ() + ") — about "
-                    + String.format("%.0f", distance) + " blocks away. I'll keep walking there across turns.";
+                return "Started walking toward (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
+                    + ") from " + npc.blockPosition().toShortString() + ". This is not arrival; check perceive "
+                    + "before giving another move.";
             }
 
             // Walk in the requested direction relative to where the NPC now faces. The target is
@@ -1012,29 +1602,47 @@ public final class NpcToolRegistry {
                 };
                 // Target = the NPC's position offset `steps` blocks in the walk direction.
                 final net.minecraft.core.BlockPos target = npc.blockPosition().relative(walkDir, steps);
+                if (state.walkTarget != null && !replaceTarget) {
+                    return movementInProgress(state);
+                }
+                final net.minecraft.world.phys.Vec3 targetCenter = net.minecraft.world.phys.Vec3.atCenterOf(target);
+                final boolean crossesWater = !throughWater && NpcManager.pathCrossesWater(npc, targetCenter);
+                final boolean blockedByTerrain = NpcManager.pathCrossesBlockCollision(npc, targetCenter);
+                final boolean needsRoute = crossesWater || blockedByTerrain;
+                final java.util.List<net.minecraft.world.phys.Vec3> route =
+                    needsRoute ? NpcManager.findDryRoute(npc, targetCenter) : null;
+                if (needsRoute && route == null) {
+                    return "No safe supported route for that move: the direct path crosses water or a solid obstacle. "
+                        + "Do not repeat the same move; inspect perceive and choose a reachable waypoint.";
+                }
 
                 // Set a smooth-walk target that the NPC's tick handler progresses over time, so the
                 // NPC visibly strides to the target instead of snapping. walkStepsRemaining is a
                 // tick-budget safety cap: enough ticks to cover `steps` blocks at the walking pace
                 // (0.25 blocks/tick), plus some slack in case the NPC bumps into terrain.
-                if (state != null) {
-                    state.walkTarget = net.minecraft.world.phys.Vec3.atCenterOf(target);
-                    state.walkStepsRemaining = (steps * 4) + 20; // ticks of budget (4 ticks/block + slack)
-                    state.walkTickCounter = 0;
+                state.walkTarget = targetCenter;
+                state.walkWaterWaypoints.clear();
+                if (route != null) {
+                    state.walkWaterWaypoints.addAll(route);
                 }
+                state.walkThroughWater = throughWater;
+                state.walkStepsRemaining = Math.max((steps * 4) + 20,
+                    route == null ? 0 : route.size() * 4 + 20);
+                state.walkTickCounter = 0;
+                return "Started walking toward (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                    + ") from " + npc.blockPosition().toShortString() + ". This is not arrival; check perceive "
+                    + "before giving another move.";
             }
 
-            // Report where the NPC ended up and whether it has solid ground beneath it.
-            final net.minecraft.core.BlockPos feet = npc.blockPosition();
-            final net.minecraft.world.level.block.state.BlockState below = npc.level().getBlockState(feet.below());
-            final boolean hasGround = !below.isAir() && below.isSolid();
-            final StringBuilder sb = new StringBuilder();
-            sb.append("Moved. Now at x=").append(feet.getX()).append(", y=").append(feet.getY())
-                .append(", z=").append(feet.getZ()).append(", facing ").append(npc.getDirection().getName()).append(".");
-            sb.append(hasGround
-                ? " There is solid ground beneath you (" + below.getBlock().getName().getString() + ")."
-                : " WARNING: there is no solid ground beneath you — you may be on a ledge or falling.");
-            return sb.toString();
+            return "Error: no movement was started.";
+        }
+
+        private String movementInProgress(final NpcManager.NpcState state) {
+            final net.minecraft.core.BlockPos destination =
+                net.minecraft.core.BlockPos.containing(state.walkTarget);
+            return "Already walking toward (" + destination.getX() + ", " + destination.getY() + ", "
+                + destination.getZ() + "); you are currently at " + npc.blockPosition().toShortString()
+                + ". Wait and use perceive to check progress. Set replace_target=true only to change course.";
         }
     }
 
@@ -1130,6 +1738,11 @@ public final class NpcToolRegistry {
             }
 
             // Determine damage from the equipped weapon (or bare hands).
+            NpcManager.equipActionItem(npc, stack ->
+                NpcManager.itemPathEndsWith(stack, "_sword")
+                    || NpcManager.itemPathEndsWith(stack, "_axe")
+                    || NpcManager.itemPathEndsWith(stack, "trident")
+                    || NpcManager.itemPathEndsWith(stack, "mace"));
             final net.minecraft.world.item.ItemStack weapon = npc.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND);
             float damage = BARE_HAND_DAMAGE;
             final String weaponName;
@@ -1148,6 +1761,8 @@ public final class NpcToolRegistry {
             // Face the target, then hit it.
             npc.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
                 target.position().add(0, target.getBbHeight() / 2.0, 0));
+            npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
             final net.minecraft.world.damagesource.DamageSource damageSource = npc.damageSources().mobAttack(npc);
             final boolean hit = target.hurtOrSimulate(damageSource, damage);
             if (!hit) {
@@ -1299,9 +1914,14 @@ public final class NpcToolRegistry {
                 }
             }
 
-            return "I couldn't craft '" + wanted + "' with my 2x2 inventory grid — either there's no 2x2 "
-                + "recipe for it, or I don't have the ingredients. If it's a bigger 3x3 recipe (like a "
-                + "tool), stand near a crafting table and use craft_table instead.";
+            // Build a helpful hint: list what the NPC actually has, and suggest the closest valid
+            // recipe, so the LLM stops guessing at item names that don't exist.
+            final StringBuilder hint = new StringBuilder();
+            hint.append("I couldn't craft '").append(wanted).append("' with my 2x2 inventory grid. ");
+            hint.append("Things I have: ").append(describeInventory(inventoryItems)).append(". ");
+            hint.append("Common 2x2 recipes: 1 log -> 4 planks, 2 planks -> 4 sticks, 4 planks -> crafting_table. ");
+            hint.append("If it's a bigger 3x3 recipe (like a tool), stand near a crafting table and use craft_table.");
+            return hint.toString();
         }
 
         /**
@@ -1318,7 +1938,19 @@ public final class NpcToolRegistry {
             final int cellCount = gridSize * gridSize;
             final java.util.List<java.util.List<net.minecraft.world.item.ItemStack>> candidates = new java.util.ArrayList<>();
 
-            // Single-item grids: fill the whole grid with one item type.
+            // Single-cell grids: one item in a single cell, rest empty. This is what simple
+            // 1-ingredient recipes need (e.g. 1 log -> 4 planks, 1 log -> wood). Without these, the
+            // NPC could never craft planks from a single log.
+            for (final net.minecraft.world.item.Item item : inventoryItems) {
+                for (int cell = 0; cell < cellCount; cell++) {
+                    final java.util.List<net.minecraft.world.item.ItemStack> grid = emptyGrid(cellCount);
+                    grid.set(cell, new net.minecraft.world.item.ItemStack(item));
+                    candidates.add(grid);
+                }
+            }
+
+            // Full-grid single-item: fill the whole grid with one item type (for recipes like
+            // 4x planks -> crafting table, or 9x blocks).
             for (final net.minecraft.world.item.Item item : inventoryItems) {
                 final java.util.List<net.minecraft.world.item.ItemStack> grid = new java.util.ArrayList<>();
                 for (int i = 0; i < cellCount; i++) {
@@ -1400,6 +2032,32 @@ public final class NpcToolRegistry {
                     return;
                 }
             }
+        }
+
+        /**
+         * Describes the NPC's inventory as a short comma-separated list of item names, used in the
+         * craft-failure hint so the LLM knows what it actually has and stops guessing invalid names.
+         */
+        private String describeInventory(final java.util.List<net.minecraft.world.item.Item> items) {
+            if (items.isEmpty()) {
+                return "nothing (empty inventory)";
+            }
+            final StringBuilder sb = new StringBuilder();
+            int shown = 0;
+            for (final net.minecraft.world.item.Item item : items) {
+                if (shown >= 12) {
+                    sb.append("...");
+                    break;
+                }
+                if (shown > 0) {
+                    sb.append(", ");
+                }
+                final net.minecraft.resources.Identifier id =
+                    net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item);
+                sb.append(id != null ? id.getPath() : item.toString());
+                shown++;
+            }
+            return sb.toString();
         }
     }
 
@@ -1537,7 +2195,17 @@ public final class NpcToolRegistry {
             final int cellCount = gridSize * gridSize;
             final java.util.List<java.util.List<net.minecraft.world.item.ItemStack>> candidates = new java.util.ArrayList<>();
 
-            // Single-item grids: fill the whole grid with one item type.
+            // Single-cell grids: one item in a single cell, rest empty (for 1-ingredient recipes
+            // like 1 log -> 4 planks that also work at a table).
+            for (final net.minecraft.world.item.Item item : inventoryItems) {
+                for (int cell = 0; cell < cellCount; cell++) {
+                    final java.util.List<net.minecraft.world.item.ItemStack> grid = emptyGridForTable(cellCount);
+                    grid.set(cell, new net.minecraft.world.item.ItemStack(item));
+                    candidates.add(grid);
+                }
+            }
+
+            // Full-grid single-item: fill the whole grid with one item type.
             for (final net.minecraft.world.item.Item item : inventoryItems) {
                 final java.util.List<net.minecraft.world.item.ItemStack> grid = new java.util.ArrayList<>();
                 for (int i = 0; i < cellCount; i++) {
@@ -1812,6 +2480,10 @@ public final class NpcToolRegistry {
             final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(target);
             if (state.isAir()) {
                 return "There's no block to interact with at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
+            }
+            final String protectedMessage = territoryBlockMessage(level, target, Region.load(server));
+            if (protectedMessage != null) {
+                return protectedMessage;
             }
             final net.minecraft.world.level.block.Block block = state.getBlock();
             final String blockName = block.getName().getString();
@@ -2728,6 +3400,10 @@ public final class NpcToolRegistry {
             int torchesPlaced = 0;
             boolean foundLava = false;
             boolean foundBigDrop = false;
+            boolean knowledgeChanged = false;
+            final WorldKnowledge knowledge = WorldKnowledge.load(server);
+            final String dimension = level.dimension().identifier().toString();
+            final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
 
             // Scan ahead (in the facing direction) and downward for hazards and dark spots.
             for (int dist = 1; dist <= SCAN_DEPTH; dist++) {
@@ -2735,10 +3411,14 @@ public final class NpcToolRegistry {
                 // Check for lava in front.
                 if (isLava(level, ahead)) {
                     foundLava = true;
+                    knowledgeChanged |= knowledge.addRecord(new WorldKnowledge.LocationRecord(
+                        WorldKnowledge.CATEGORY_HAZARD, "lava", dimension, ahead, npcName, "minecraft:lava"));
                 }
                 // Check for a big drop below (air for several blocks).
                 if (dist == 1 && hasBigDropBelow(level, ahead)) {
                     foundBigDrop = true;
+                    knowledgeChanged |= knowledge.addRecord(new WorldKnowledge.LocationRecord(
+                        WorldKnowledge.CATEGORY_HAZARD, "drop", dimension, ahead, npcName, ""));
                 }
                 // Place a torch in dark spots ahead (if the NPC has torches).
                 final int light = level.getRawBrightness(ahead, 0);
@@ -2775,6 +3455,9 @@ public final class NpcToolRegistry {
             if (!foundLava && !foundBigDrop) {
                 report.append(" The path ahead looks safe to explore.");
             }
+            if (knowledgeChanged) {
+                WorldKnowledge.save(server, knowledge);
+            }
             return report.toString();
         }
 
@@ -2799,6 +3482,10 @@ public final class NpcToolRegistry {
 
         /** Places a torch at the given position if the NPC has one in its inventory. Returns true if placed. */
         private boolean placeTorch(final net.minecraft.world.level.Level level, final net.minecraft.core.BlockPos pos) {
+            if (territoryBlockMessage(level, pos, Region.load(server)) != null) {
+                return false;
+            }
+
             // Find a torch in the NPC's inventory.
             int torchSlot = -1;
             for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
@@ -2811,11 +3498,13 @@ public final class NpcToolRegistry {
             if (torchSlot < 0) {
                 return false; // No torches available.
             }
-            // Consume one torch and place it.
+            // Place first so a failed placement doesn't consume the torch.
+            if (!level.setBlock(pos, net.minecraft.world.level.block.Blocks.TORCH.defaultBlockState(), 3)) {
+                return false;
+            }
             final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, torchSlot);
             stack.shrink(1);
             NpcData.setItem(npc, torchSlot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
-            level.setBlock(pos, net.minecraft.world.level.block.Blocks.TORCH.defaultBlockState(), 3);
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }
@@ -2824,8 +3513,1260 @@ public final class NpcToolRegistry {
     }
 
     /**
-     * fish — let the NPC fish in nearby water to gather food (fish). The NPC needs a fishing rod (or
-     * any rod) and water nearby; it casts a line and, after a short wait, reels in a fish. This gives
+     * Starts the NPC walking toward a destination (reusing the smooth walk-target mechanism the
+     * move tool uses). Returns a short status message, or an error string if the destination is too
+     * far or the NPC can't walk.
+     */
+    private String walkToDestination(final net.minecraft.core.BlockPos dest) {
+        final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+        if (state == null) {
+            return "I can't walk right now (no movement state).";
+        }
+        final double distance = npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(dest));
+        if (distance > 128) {
+            return "That spot (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
+                + ") is too far away (over 8 chunks). Pick something closer.";
+        }
+        state.walkTarget = net.minecraft.world.phys.Vec3.atCenterOf(dest);
+        state.walkWaterWaypoints.clear();
+        state.walkThroughWater = false;
+        state.walkStepsRemaining = (int) (distance * 4) + 40;
+        state.walkTickCounter = 0;
+        final float yaw = (float) (Math.toDegrees(Math.atan2(-(dest.getX() - npc.getX()), -(dest.getZ() - npc.getZ()))));
+        npc.setYRot(yaw);
+        npc.setYBodyRot(yaw);
+        npc.setYHeadRot(yaw);
+        return "Walking to (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ() + ") — about "
+            + String.format("%.0f", distance) + " blocks away.";
+    }
+
+    private String approachBlockForMining(final net.minecraft.core.BlockPos target) {
+        final net.minecraft.world.phys.Vec3 targetCenter = net.minecraft.world.phys.Vec3.atCenterOf(target);
+        final double horizontalDistance = Math.hypot(targetCenter.x - npc.getX(), targetCenter.z - npc.getZ());
+        final double reachDistance = npc.getEyePosition().distanceTo(targetCenter);
+        if (horizontalDistance <= MINING_HORIZONTAL_RANGE && reachDistance <= MAX_MINING_REACH) {
+            final NpcManager.NpcState currentState = NpcManager.getState(npc.getUUID());
+            if (currentState != null && currentState.walkTarget != null) {
+                final double remaining = Math.hypot(currentState.walkTarget.x - npc.getX(),
+                    currentState.walkTarget.z - npc.getZ());
+                if (remaining >= 0.3D) {
+                    return "I'm still walking. Wait until I finish moving, then mine the block.";
+                }
+                npc.setPos(currentState.walkTarget.x, npc.getY(), currentState.walkTarget.z);
+                currentState.walkTarget = null;
+                currentState.walkWaterWaypoints.clear();
+                currentState.walkStepsRemaining = 0;
+                currentState.walkThroughWater = false;
+                currentState.walkTickCounter = 0;
+                npc.setDeltaMovement(0.0D, npc.getDeltaMovement().y, 0.0D);
+            }
+            return null;
+        }
+
+        final double distance = npc.position().distanceTo(targetCenter);
+        if (distance > MAX_MINING_APPROACH_DISTANCE) {
+            return "That block is too far away to approach safely. Move closer, then try mining it again.";
+        }
+
+        final net.minecraft.core.BlockPos standingPosition = findMiningStandPosition(target);
+        if (standingPosition == null) {
+            return "I can't find a safe, dry position beside that block. Move to a clear approach and try again.";
+        }
+
+        final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+        if (state == null) {
+            return "I can't approach that block right now (no movement state).";
+        }
+        final net.minecraft.world.phys.Vec3 destination =
+            net.minecraft.world.phys.Vec3.atCenterOf(standingPosition);
+        if (state.walkTarget != null) {
+            if (state.walkTarget.distanceTo(destination) < 0.75D) {
+                return "I'm already walking beside the block at (" + target.getX() + ", " + target.getY() + ", "
+                    + target.getZ() + "). Wait until I arrive, then try mining it again.";
+            }
+            return "I'm already walking to another destination. Let me finish that move before mining.";
+        }
+
+        final boolean crossesWater = NpcManager.pathCrossesWater(npc, destination);
+        final java.util.List<net.minecraft.world.phys.Vec3> route =
+            crossesWater ? NpcManager.findDryRoute(npc, destination) : null;
+        if (crossesWater && route == null) {
+            return "I can't find a dry route to a safe position beside that block.";
+        }
+
+        state.walkTarget = destination;
+        state.walkWaterWaypoints.clear();
+        if (route != null) {
+            state.walkWaterWaypoints.addAll(route);
+        }
+        state.walkThroughWater = false;
+        state.walkStepsRemaining = Math.max((int) (distance * 4) + 40,
+            route == null ? 0 : route.size() * 4 + 20);
+        state.walkTickCounter = 0;
+        faceBlock(target);
+        return "Walking up to (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
+            + ") before mining. Call the mining action again when I arrive.";
+    }
+
+    private net.minecraft.core.BlockPos findMiningStandPosition(final net.minecraft.core.BlockPos target) {
+        final java.util.List<net.minecraft.core.BlockPos> candidates = new java.util.ArrayList<>();
+        final int[][] horizontalOffsets = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        final net.minecraft.core.BlockPos feet = npc.blockPosition();
+        for (int dy = -2; dy <= 2; dy++) {
+            for (final int[] offset : horizontalOffsets) {
+                final net.minecraft.core.BlockPos candidate =
+                    new net.minecraft.core.BlockPos(target.getX() + offset[0], feet.getY() + dy,
+                        target.getZ() + offset[1]);
+                if (!isDryStandingPosition(candidate)) {
+                    continue;
+                }
+                final net.minecraft.world.phys.Vec3 candidateCenter =
+                    net.minecraft.world.phys.Vec3.atCenterOf(candidate);
+                final double horizontalDistance =
+                    Math.hypot(target.getX() + 0.5D - candidateCenter.x, target.getZ() + 0.5D - candidateCenter.z);
+                final net.minecraft.world.phys.Vec3 candidateEye =
+                    new net.minecraft.world.phys.Vec3(candidateCenter.x,
+                        candidate.getY() + npc.getEyeHeight(), candidateCenter.z);
+                if (horizontalDistance <= MINING_HORIZONTAL_RANGE
+                        && candidateEye.distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(target)) <= MAX_MINING_REACH) {
+                    candidates.add(candidate);
+                }
+            }
+        }
+        candidates.sort(java.util.Comparator.comparingDouble(
+            candidate -> npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(candidate))));
+        for (final net.minecraft.core.BlockPos candidate : candidates) {
+            if (!NpcManager.pathCrossesWater(npc, net.minecraft.world.phys.Vec3.atCenterOf(candidate))
+                    || NpcManager.findDryRoute(npc, net.minecraft.world.phys.Vec3.atCenterOf(candidate)) != null) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private boolean isDryStandingPosition(final net.minecraft.core.BlockPos feet) {
+        final net.minecraft.world.level.Level level = npc.level();
+        final net.minecraft.core.BlockPos head = feet.above();
+        final net.minecraft.core.BlockPos ground = feet.below();
+        return !level.getFluidState(feet).is(net.minecraft.tags.FluidTags.WATER)
+            && !level.getFluidState(feet).is(net.minecraft.tags.FluidTags.LAVA)
+            && !level.getFluidState(head).is(net.minecraft.tags.FluidTags.WATER)
+            && !level.getFluidState(head).is(net.minecraft.tags.FluidTags.LAVA)
+            && level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
+            && level.getBlockState(head).getCollisionShape(level, head).isEmpty()
+            && !level.getBlockState(ground).getCollisionShape(level, ground).isEmpty();
+    }
+
+    private void faceBlock(final net.minecraft.core.BlockPos target) {
+        final net.minecraft.world.phys.Vec3 center = net.minecraft.world.phys.Vec3.atCenterOf(target);
+        final double dx = center.x - npc.getX();
+        final double dz = center.z - npc.getZ();
+        if (Math.abs(dx) + Math.abs(dz) > 1.0E-4D) {
+            final float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            npc.setYRot(yaw);
+            npc.setYBodyRot(yaw);
+            npc.setYHeadRot(yaw);
+        }
+        npc.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES, center);
+    }
+
+    /**
+     * farm — till soil, plant seeds/crops, and harvest mature crops at the NPC's designated farm
+     * plot (or a given spot). The NPC walks to the plot to work it. This gives the NPC a renewable
+     * food source and a reason to tend a specific place.
+     */
+    private final class FarmTool implements Tool {
+        @Override
+        public String name() {
+            return "farm";
+        }
+
+        @Override
+        public String description() {
+            return "Work your farm plot: till dirt/grass into farmland, plant seeds, and harvest mature "
+                + "crops (then replant). Only work nearby flat soil with water at the same height, within "
+                + "four horizontal blocks. Provide 'action' = till | plant | harvest | set_spot. "
+                + "Use set_spot to choose a suitable nearby waterside plot.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject action = new JsonObject();
+            action.addProperty("type", "string");
+            final JsonArray actions = new JsonArray();
+            actions.add("till");
+            actions.add("plant");
+            actions.add("harvest");
+            actions.add("set_spot");
+            action.addProperty("enum", "");
+            action.add("enum", actions);
+            action.addProperty("description", "What to do: till (make farmland), plant (sow seeds), harvest (collect + replant), or set_spot (designate the farm plot).");
+            properties.add("action", action);
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("action");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String action = arguments.has("action") ? arguments.get("action").getAsString().toLowerCase() : "";
+            final net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) npc.level();
+
+            if (action.equals("set_spot")) {
+                final net.minecraft.core.BlockPos spot = findSuitablePlot(level, npc.blockPosition(), 8);
+                if (spot == null) {
+                    return noSuitablePlotMessage();
+                }
+                NpcData.setSpotFarm(npc, spot);
+                if (server != null) {
+                    NpcFileStorage.save(server, npc);
+                }
+                return "Designated (" + spot.getX() + ", " + spot.getY() + ", " + spot.getZ()
+                    + ") as my farm plot. It has flat soil and same-level water nearby.";
+            }
+
+            net.minecraft.core.BlockPos plot = NpcData.getSpotFarm(npc);
+            if (plot != null && !isFarmSoil(level.getBlockState(plot))
+                    && isFarmSoil(level.getBlockState(plot.below()))) {
+                plot = plot.below();
+            }
+            if (!isSuitablePlot(level, plot)) {
+                plot = findSuitablePlot(level, npc.blockPosition(), 8);
+                if (plot == null) {
+                    return noSuitablePlotMessage();
+                }
+                NpcData.setSpotFarm(npc, plot);
+                if (server != null) {
+                    NpcFileStorage.save(server, npc);
+                }
+            }
+
+            // Walk to the plot if we're not already near it.
+            final net.minecraft.core.BlockPos standingPosition = plot.above();
+            final double dist = npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(standingPosition));
+            if (dist > 4.0) {
+                return walkToDestination(standingPosition) + " (I'll work the nearby waterside plot once I arrive — call farm again.)";
+            }
+
+            return switch (action) {
+                case "till" -> tillNearby(level, plot);
+                case "plant" -> plantNearby(level, plot);
+                case "harvest" -> harvestNearby(level, plot);
+                default -> "Error: 'action' must be till, plant, harvest, or set_spot.";
+            };
+        }
+
+        /** Tills dirt/grass blocks near the plot into farmland. */
+        private String tillNearby(final net.minecraft.server.level.ServerLevel level, final net.minecraft.core.BlockPos plot) {
+            final Region protectedRegions = Region.load(server);
+            // Till the nearest eligible block only. Keep the plot compact and require water at
+            // exactly the farmland's Y-level so hills and dry ground are never selected.
+            for (final net.minecraft.core.BlockPos pos : farmWorkArea(plot, 2)) {
+                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                final net.minecraft.world.level.block.Block block = state.getBlock();
+                if ((block == net.minecraft.world.level.block.Blocks.DIRT
+                        || block == net.minecraft.world.level.block.Blocks.GRASS_BLOCK)
+                        && level.getBlockState(pos.above()).getCollisionShape(level, pos.above()).isEmpty()
+                        && hasSameLevelWaterWithin(level, pos, 4)) {
+                    final String protectedMessage = territoryBlockMessage(level, pos, protectedRegions);
+                    if (protectedMessage != null) {
+                        return protectedMessage;
+                    }
+                    NpcManager.equipActionItem(npc,
+                        stack -> NpcManager.itemPathEndsWith(stack, "_hoe"));
+                    npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                        net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+                    if (level.setBlock(pos, net.minecraft.world.level.block.Blocks.FARMLAND.defaultBlockState(), 3)) {
+                        if (npc.level().getServer() != null) {
+                            NpcFileStorage.save(npc.level().getServer(), npc);
+                        }
+                        NpcData.addSkillXp(npc, NpcData.SKILL_FARMING, 2);
+                        return "Tilled a block into farmland at (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ()
+                            + "). Call farm till again to till more.";
+                    }
+                }
+            }
+            return "No flat dirt/grass within 2 blocks of the plot has water at the same level within 4 blocks. "
+                + "Choose a flatter spot beside water, then use farm set_spot.";
+        }
+
+        private String noSuitablePlotMessage() {
+            return "No suitable farm plot found within 8 blocks: choose flat dirt or grass with water at the same "
+                + "height within 4 horizontal blocks, then use farm set_spot.";
+        }
+
+        private net.minecraft.core.BlockPos findSuitablePlot(final net.minecraft.world.level.Level level,
+                                                               final net.minecraft.core.BlockPos origin,
+                                                               final int radius) {
+            net.minecraft.core.BlockPos best = null;
+            double bestDistance = Double.MAX_VALUE;
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (dx * dx + dz * dz > radius * radius) {
+                        continue;
+                    }
+                    for (int dy = -2; dy <= 1; dy++) {
+                        final net.minecraft.core.BlockPos candidate = origin.offset(dx, dy, dz);
+                        if (!isSuitablePlot(level, candidate)) {
+                            continue;
+                        }
+                        final double distance = Math.sqrt(dx * dx + dz * dz) + Math.abs(dy) * 0.75D;
+                        if (distance < bestDistance) {
+                            best = candidate;
+                            bestDistance = distance;
+                        }
+                    }
+                }
+            }
+            return best;
+        }
+
+        private boolean isSuitablePlot(final net.minecraft.world.level.Level level,
+                                       final net.minecraft.core.BlockPos pos) {
+            return pos != null && isFarmSoil(level.getBlockState(pos))
+                && hasSameLevelWaterWithin(level, pos, 4);
+        }
+
+        private boolean isFarmSoil(final net.minecraft.world.level.block.state.BlockState state) {
+            return state.is(net.minecraft.world.level.block.Blocks.DIRT)
+                || state.is(net.minecraft.world.level.block.Blocks.GRASS_BLOCK)
+                || state.is(net.minecraft.world.level.block.Blocks.FARMLAND);
+        }
+
+        private boolean hasSameLevelWaterWithin(final net.minecraft.world.level.Level level,
+                                                final net.minecraft.core.BlockPos center, final int radius) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (level.getFluidState(center.offset(dx, 0, dz)).is(net.minecraft.tags.FluidTags.WATER)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private java.util.List<net.minecraft.core.BlockPos> farmWorkArea(final net.minecraft.core.BlockPos center,
+                                                                         final int radius) {
+            final java.util.List<net.minecraft.core.BlockPos> positions = new java.util.ArrayList<>();
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    positions.add(center.offset(dx, 0, dz));
+                }
+            }
+            positions.sort(java.util.Comparator.comparingInt(pos -> {
+                final int dx = pos.getX() - center.getX();
+                final int dz = pos.getZ() - center.getZ();
+                return dx * dx + dz * dz;
+            }));
+            return positions;
+        }
+
+        /** Plants any seeds/crops the NPC has on tilled farmland near the plot. */
+        private String plantNearby(final net.minecraft.server.level.ServerLevel level, final net.minecraft.core.BlockPos plot) {
+            final Region protectedRegions = Region.load(server);
+            int planted = 0;
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                final net.minecraft.world.level.block.Block crop = cropBlockForSeed(stack.getItem());
+                if (crop == null) {
+                    continue; // Not a plantable seed.
+                }
+                boolean plantedOne = false;
+                for (final net.minecraft.core.BlockPos pos : farmWorkArea(plot, 2)) {
+                    final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                    final net.minecraft.core.BlockPos cropPos = pos.above();
+                    if (state.getBlock() == net.minecraft.world.level.block.Blocks.FARMLAND
+                            && level.getBlockState(cropPos).isAir()
+                            && hasSameLevelWaterWithin(level, pos, 4)) {
+                        final String protectedMessage = territoryBlockMessage(level, cropPos, protectedRegions);
+                        if (protectedMessage != null) {
+                            return protectedMessage;
+                        }
+                        if (level.setBlock(cropPos, crop.defaultBlockState(), 3)) {
+                            stack.shrink(1);
+                            NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+                            planted++;
+                            plantedOne = true;
+                            break;
+                        }
+                    }
+                }
+                if (plantedOne) {
+                    break; // Plant one seed per call to keep it simple and reliable.
+                }
+            }
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            NpcData.addSkillXp(npc, NpcData.SKILL_FARMING, planted * 3);
+            return planted > 0 ? "Planted " + planted + " seed(s) on farmland." : "No seeds or tilled farmland available to plant.";
+        }
+
+        /** Harvests mature crops near the plot, replants them, and collects the produce. */
+        private String harvestNearby(final net.minecraft.server.level.ServerLevel level, final net.minecraft.core.BlockPos plot) {
+            final Region protectedRegions = Region.load(server);
+            // Harvest ONE mature crop per call (not the whole plot at once).
+            for (final net.minecraft.core.BlockPos soilPos : farmWorkArea(plot, 2)) {
+                final net.minecraft.core.BlockPos pos = soilPos.above();
+                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                final net.minecraft.world.level.block.Block block = state.getBlock();
+                if (block instanceof net.minecraft.world.level.block.CropBlock crop && crop.isMaxAge(state)
+                        && level.getBlockState(soilPos).getBlock() == net.minecraft.world.level.block.Blocks.FARMLAND
+                        && hasSameLevelWaterWithin(level, soilPos, 4)) {
+                    final String protectedMessage = territoryBlockMessage(level, pos, protectedRegions);
+                    if (protectedMessage != null) {
+                        return protectedMessage;
+                    }
+                    // Collect the produce and replant by resetting the crop to an early age.
+                    final net.minecraft.world.item.ItemStack produce = new net.minecraft.world.item.ItemStack(crop.asItem());
+                    NpcData.addItem(npc, produce);
+                    level.setBlock(pos, crop.getStateForAge(0), 3);
+                    if (npc.level().getServer() != null) {
+                        NpcFileStorage.save(npc.level().getServer(), npc);
+                    }
+                    NpcData.addSkillXp(npc, NpcData.SKILL_FARMING, 3);
+                    return "Harvested a mature crop and replanted it. Call farm harvest again for more.";
+                }
+            }
+            return "No mature crops nearby to harvest.";
+        }
+
+        /** Maps a seed/produce item to the crop block it grows into, or null if not plantable. */
+        private net.minecraft.world.level.block.Block cropBlockForSeed(final net.minecraft.world.item.Item item) {
+            if (item == net.minecraft.world.item.Items.WHEAT_SEEDS) {
+                return net.minecraft.world.level.block.Blocks.WHEAT;
+            }
+            if (item == net.minecraft.world.item.Items.CARROT) {
+                return net.minecraft.world.level.block.Blocks.CARROTS;
+            }
+            if (item == net.minecraft.world.item.Items.POTATO) {
+                return net.minecraft.world.level.block.Blocks.POTATOES;
+            }
+            if (item == net.minecraft.world.item.Items.BEETROOT_SEEDS) {
+                return net.minecraft.world.level.block.Blocks.BEETROOTS;
+            }
+            return null;
+        }
+    }
+
+    /**
+     * tree_farm — plant saplings at the NPC's designated tree grove and harvest grown trees. The NPC
+     * walks to the grove to work it, giving it a renewable wood source.
+     */
+    private final class TreeFarmTool implements Tool {
+        @Override
+        public String name() {
+            return "tree_farm";
+        }
+
+        @Override
+        public String description() {
+            return "Work your tree grove: plant saplings and harvest wood from grown trees, then replant. "
+                + "Provide 'action' = plant | harvest | set_spot. The NPC walks to the grove to do it.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject action = new JsonObject();
+            action.addProperty("type", "string");
+            final JsonArray actions = new JsonArray();
+            actions.add("plant");
+            actions.add("harvest");
+            actions.add("set_spot");
+            action.addProperty("enum", "");
+            action.add("enum", actions);
+            action.addProperty("description", "What to do: plant (sow saplings), harvest (chop grown trees + replant), or set_spot (designate the grove).");
+            properties.add("action", action);
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("action");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String action = arguments.has("action") ? arguments.get("action").getAsString().toLowerCase() : "";
+            final net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) npc.level();
+
+            if (action.equals("set_spot")) {
+                final net.minecraft.core.BlockPos spot = npc.blockPosition();
+                NpcData.setSpotTree(npc, spot);
+                if (server != null) {
+                    NpcFileStorage.save(server, npc);
+                }
+                return "Designated (" + spot.getX() + ", " + spot.getY() + ", " + spot.getZ()
+                    + ") as my tree grove. I'll travel here to plant and harvest trees.";
+            }
+
+            net.minecraft.core.BlockPos grove = NpcData.getSpotTree(npc);
+            if (grove == null) {
+                grove = npc.blockPosition();
+            }
+
+            final double dist = npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(grove));
+            if (dist > 4.0) {
+                return walkToDestination(grove) + " (I'll work the grove once I arrive — call tree_farm again.)";
+            }
+
+            return switch (action) {
+                case "plant" -> plantSaplings(level, grove);
+                case "harvest" -> harvestTrees(level, grove);
+                default -> "Error: 'action' must be plant, harvest, or set_spot.";
+            };
+        }
+
+        /** Plants one sapling the NPC has on grass/dirt near the grove. */
+        private String plantSaplings(final net.minecraft.server.level.ServerLevel level, final net.minecraft.core.BlockPos grove) {
+            final Region protectedRegions = Region.load(server);
+            for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                if (stack.isEmpty() || !(stack.getItem() instanceof net.minecraft.world.item.BlockItem blockItem)
+                        || !(blockItem.getBlock() instanceof net.minecraft.world.level.block.SaplingBlock)) {
+                    continue; // Not a sapling.
+                }
+                for (final net.minecraft.core.BlockPos pos : scanArea(level, grove, 4)) {
+                    final net.minecraft.world.level.block.state.BlockState below = level.getBlockState(pos.below());
+                    final net.minecraft.world.level.block.Block belowBlock = below.getBlock();
+                    if (belowBlock == net.minecraft.world.level.block.Blocks.GRASS_BLOCK
+                            || belowBlock == net.minecraft.world.level.block.Blocks.DIRT) {
+                        final String protectedMessage = territoryBlockMessage(level, pos, protectedRegions);
+                        if (protectedMessage != null) {
+                            return protectedMessage;
+                        }
+                        if (level.setBlock(pos, blockItem.getBlock().defaultBlockState(), 3)) {
+                            stack.shrink(1);
+                            NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
+                            if (npc.level().getServer() != null) {
+                                NpcFileStorage.save(npc.level().getServer(), npc);
+                            }
+                            NpcData.addSkillXp(npc, NpcData.SKILL_BUILDING, 2);
+                            return "Planted a sapling in the grove.";
+                        }
+                    }
+                }
+            }
+            return "No saplings or suitable ground (grass/dirt) to plant.";
+        }
+
+        /** Harvests grown tree trunks near the grove and collects wood. */
+        private String harvestTrees(final net.minecraft.server.level.ServerLevel level, final net.minecraft.core.BlockPos grove) {
+            final Region protectedRegions = Region.load(server);
+            for (final net.minecraft.core.BlockPos pos : scanArea(level, grove, 5)) {
+                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                if (state.is(net.minecraft.tags.BlockTags.LOGS)) {
+                    if (territoryBlockMessage(level, pos, protectedRegions) != null) {
+                        continue;
+                    }
+                    equipMiningTool(state);
+                    npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                        net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+                    if (!level.destroyBlock(pos, true, npc, 0)) {
+                        continue;
+                    }
+
+                    // Collect the actual dropped log rather than adding a second copy ourselves.
+                    final net.minecraft.world.item.Item logItem = state.getBlock().asItem();
+                    final net.minecraft.world.phys.AABB dropArea = new net.minecraft.world.phys.AABB(pos).inflate(1.0D);
+                    for (final net.minecraft.world.entity.item.ItemEntity itemEntity :
+                            level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, dropArea,
+                                entity -> !entity.isRemoved() && entity.getItem().getItem() == logItem)) {
+                        final net.minecraft.world.item.ItemStack stack = itemEntity.getItem();
+                        final int leftover = NpcData.addItem(npc, stack);
+                        if (leftover <= 0) {
+                            itemEntity.discard();
+                        } else if (leftover < stack.getCount()) {
+                            itemEntity.setItem(stack.copyWithCount(leftover));
+                        }
+                    }
+                    if (npc.level().getServer() != null) {
+                        NpcFileStorage.save(npc.level().getServer(), npc);
+                    }
+                    NpcData.addSkillXp(npc, NpcData.SKILL_MINING, 2);
+                    return "Harvested one wood block from the grove. Call tree_farm harvest again for more.";
+                }
+            }
+            return "No unprotected grown tree trunks nearby to harvest.";
+        }
+    }
+
+    /**
+     * fish_spot — designate a fishing spot and travel to it to fish. Unlike the plain 'fish' tool
+     * (which fishes wherever the NPC happens to be near water), this lets the NPC set a specific
+     * water location and walk back to it whenever it wants to fish.
+     */
+    private final class FishSpotTool implements Tool {
+        @Override
+        public String name() {
+            return "fish_spot";
+        }
+
+        @Override
+        public String description() {
+            return "Manage your fishing spot: set_spot (designate a water location as your fishing "
+                + "spot) or go_fish (walk to your spot and fish there). The NPC travels to the spot.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject action = new JsonObject();
+            action.addProperty("type", "string");
+            final JsonArray actions = new JsonArray();
+            actions.add("set_spot");
+            actions.add("go_fish");
+            action.addProperty("enum", "");
+            action.add("enum", actions);
+            action.addProperty("description", "set_spot to designate your fishing spot, or go_fish to walk there and fish.");
+            properties.add("action", action);
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("action");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String action = arguments.has("action") ? arguments.get("action").getAsString().toLowerCase() : "";
+
+            if (action.equals("set_spot")) {
+                final net.minecraft.core.BlockPos spot = npc.blockPosition();
+                NpcData.setSpotFish(npc, spot);
+                if (server != null) {
+                    NpcFileStorage.save(server, npc);
+                }
+                return "Designated (" + spot.getX() + ", " + spot.getY() + ", " + spot.getZ()
+                    + ") as my fishing spot. I'll travel here to fish.";
+            }
+
+            if (action.equals("go_fish")) {
+                final net.minecraft.core.BlockPos spot = NpcData.getSpotFish(npc);
+                if (spot == null) {
+                    return "I haven't set a fishing spot yet. Use fish_spot with action=set_spot near some water first.";
+                }
+                final double dist = npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(spot));
+                if (dist > 4.0) {
+                    return walkToDestination(spot) + " (I'll fish once I arrive — call fish_spot go_fish again.)";
+                }
+                // At the spot: fish (reuse the fishing logic by granting a fish if water is nearby).
+                if (isWaterNearbyStatic()) {
+                    final net.minecraft.world.item.ItemStack fish = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COD);
+                    NpcData.addItem(npc, fish);
+                    if (npc.level().getServer() != null) {
+                        NpcFileStorage.save(npc.level().getServer(), npc);
+                    }
+                    NpcData.addSkillXp(npc, NpcData.SKILL_FISHING, 10);
+                    return "Fished at my spot and reeled in a cod!";
+                }
+                return "I'm at my fishing spot but there's no water right here. Move to the water's edge and try again.";
+            }
+
+            return "Error: 'action' must be set_spot or go_fish.";
+        }
+
+        /** Checks for water near the NPC (static helper mirroring FishingTool's check). */
+        private boolean isWaterNearbyStatic() {
+            final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            for (int dx = -3; dx <= 3; dx++) {
+                for (int dy = -2; dy <= 1; dy++) {
+                    for (int dz = -3; dz <= 3; dz++) {
+                        final net.minecraft.world.level.block.state.BlockState state =
+                            npc.level().getBlockState(origin.offset(dx, dy, dz));
+                        if (state.is(net.minecraft.world.level.block.Blocks.WATER)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Scans a square area around a center position and yields each BlockPos. Used by the farming and
+     * tree-farming tools to find tillable/plantable/harvestable blocks near a plot.
+     */
+    private java.util.List<net.minecraft.core.BlockPos> scanArea(final net.minecraft.world.level.Level level,
+                                                                 final net.minecraft.core.BlockPos center, final int radius) {
+        final java.util.List<net.minecraft.core.BlockPos> result = new java.util.ArrayList<>();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                result.add(center.offset(dx, 0, dz));
+            }
+        }
+        return result;
+    }
+
+    private String territoryBlockMessage(final net.minecraft.world.level.Level level,
+                                         final net.minecraft.core.BlockPos pos, final Region regions) {
+        final String owner = NpcManager.getTerritoryOwner(level, pos, npc.getUUID(), regions);
+        if (owner == null) {
+            return null;
+        }
+        return "Blocked: (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ()
+            + ") is part of " + owner + "'s territory. Choose a different spot.";
+    }
+
+    private String placementObstruction(final net.minecraft.world.level.Level level,
+                                        final net.minecraft.core.BlockPos pos,
+                                        final net.minecraft.world.level.block.state.BlockState state) {
+        final net.minecraft.world.phys.shapes.VoxelShape collision = state.getCollisionShape(level, pos);
+        if (collision.isEmpty()) {
+            return null;
+        }
+        for (final net.minecraft.world.phys.AABB localBox : collision.toAabbs()) {
+            final net.minecraft.world.phys.AABB worldBox = localBox.move(pos.getX(), pos.getY(), pos.getZ());
+            if (worldBox.intersects(npc.getBoundingBox())) {
+                return "Blocked: placing that block would intersect you. Move clear of the target space and try another spot.";
+            }
+            for (final net.minecraft.world.entity.Entity entity :
+                    level.getEntities(npc, worldBox, candidate -> !candidate.isRemoved() && candidate.isAlive())) {
+                if (worldBox.intersects(entity.getBoundingBox())) {
+                    final String name = entity.getName().getString();
+                    return "Blocked: placing that block would intersect " + name
+                        + ". Wait until the space is clear or choose another spot.";
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean hasLineOfSight(final net.minecraft.world.level.Level level,
+                                   final net.minecraft.world.entity.Entity observer,
+                                   final net.minecraft.core.BlockPos target) {
+        final net.minecraft.world.phys.Vec3 from = observer.getEyePosition();
+        final net.minecraft.world.phys.Vec3 to = net.minecraft.world.phys.Vec3.atCenterOf(target);
+        final double dx = to.x - from.x;
+        final double dy = to.y - from.y;
+        final double dz = to.z - from.z;
+        final int steps = (int) Math.ceil(from.distanceTo(to) * 2.0D);
+        for (int i = 1; i < steps; i++) {
+            final double t = (double) i / steps;
+            final net.minecraft.core.BlockPos check = new net.minecraft.core.BlockPos(
+                (int) Math.floor(from.x + dx * t),
+                (int) Math.floor(from.y + dy * t),
+                (int) Math.floor(from.z + dz * t));
+            if (check.equals(target) || check.equals(observer.blockPosition())
+                    || check.equals(observer.blockPosition().above())) {
+                continue;
+            }
+            final net.minecraft.world.level.block.state.BlockState blocker = level.getBlockState(check);
+            if (!blocker.getCollisionShape(level, check).isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void equipMiningTool(final net.minecraft.world.level.block.state.BlockState state) {
+    if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_AXE)) {
+        NpcManager.equipActionItem(npc,
+            stack -> NpcManager.itemPathEndsWith(stack, "_axe"));
+    } else if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_PICKAXE)) {
+        NpcManager.equipActionItem(npc,
+            stack -> NpcManager.itemPathEndsWith(stack, "_pickaxe"));
+    } else if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_SHOVEL)) {
+        NpcManager.equipActionItem(npc,
+            stack -> NpcManager.itemPathEndsWith(stack, "_shovel"));
+    } else if (state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_HOE)) {
+        NpcManager.equipActionItem(npc,
+            stack -> NpcManager.itemPathEndsWith(stack, "_hoe"));
+    }
+    }
+
+    /**
+     * group_project — let the crew coordinate on ONE shared structure. Actions:
+     *   set_goal   — establish/announce the group's shared project goal.
+     *   join       — sign up as a builder for the current project.
+     *   design     — add a block to the shared blueprint (the agreed design).
+     *   build_next — place the next block of the shared design (if you have the material).
+     *   status     — see the current project goal, progress, and who's building.
+     * This is what lets the crew build a house TOGETHER instead of each doing their own thing.
+     */
+    private final class GroupProjectTool implements Tool {
+        @Override
+        public String name() {
+            return "group_project";
+        }
+
+        @Override
+        public String description() {
+            return "Coordinate with the other AI Players on ONE shared structure. Actions: set_goal "
+                + "(announce the group project), join (sign up as a builder), design (add a block to the "
+                + "shared blueprint), build_next (place the next block of the shared design), status "
+                + "(see the project and progress).";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject action = new JsonObject();
+            action.addProperty("type", "string");
+            final JsonArray actions = new JsonArray();
+            actions.add("set_goal");
+            actions.add("join");
+            actions.add("design");
+            actions.add("build_next");
+            actions.add("status");
+            action.addProperty("enum", "");
+            action.add("enum", actions);
+            action.addProperty("description", "What to do with the group project.");
+            properties.add("action", action);
+
+            // Optional fields for set_goal (goal text) and design (block + x/y/z).
+            final JsonObject goal = new JsonObject();
+            goal.addProperty("type", "string");
+            goal.addProperty("description", "For set_goal: the shared project goal text.");
+            properties.add("goal", goal);
+            final JsonObject block = new JsonObject();
+            block.addProperty("type", "string");
+            block.addProperty("description", "For design: the block registry id to add to the blueprint.");
+            properties.add("block", block);
+            final JsonObject x = new JsonObject();
+            x.addProperty("type", "integer");
+            x.addProperty("description", "For design: X coordinate of the block in the shared design.");
+            properties.add("x", x);
+            final JsonObject y = new JsonObject();
+            y.addProperty("type", "integer");
+            y.addProperty("description", "For design: Y coordinate.");
+            properties.add("y", y);
+            final JsonObject z = new JsonObject();
+            z.addProperty("type", "integer");
+            z.addProperty("description", "For design: Z coordinate.");
+            properties.add("z", z);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("action");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String action = arguments.has("action") ? arguments.get("action").getAsString().toLowerCase() : "";
+            final GroupProject project = GroupProject.load(server);
+
+            switch (action) {
+                case "set_goal": {
+                    final String goalText = arguments.has("goal") ? arguments.get("goal").getAsString() : "";
+                    if (goalText.isEmpty()) {
+                        return "Error: 'goal' is required for set_goal (what are we building together?).";
+                    }
+                    final GroupProject newProject = project != null ? project : new GroupProject();
+                    newProject.goal = goalText;
+                    newProject.active = true;
+                    newProject.addBuilder(npc.getUUID());
+                    GroupProject.save(server, newProject);
+                    return "Announced the group project: \"" + goalText + "\". I joined as a builder. "
+                        + "Other AI Players can join and we'll build it together.";
+                }
+                case "join": {
+                    if (project == null) {
+                        return "There's no group project yet. Use group_project set_goal to start one.";
+                    }
+                    project.addBuilder(npc.getUUID());
+                    GroupProject.save(server, project);
+                    return "Joined the group project \"" + project.goal + "\" as a builder.";
+                }
+                case "design": {
+                    if (project == null) {
+                        return "There's no group project yet. Use group_project set_goal to start one.";
+                    }
+                    final String blockArg = arguments.has("block") ? arguments.get("block").getAsString() : "";
+                    if (blockArg.isEmpty() || !arguments.has("x") || !arguments.has("y") || !arguments.has("z")) {
+                        return "Error: design needs 'block' and x, y, z coordinates.";
+                    }
+                    final net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(
+                        arguments.get("x").getAsInt(), arguments.get("y").getAsInt(), arguments.get("z").getAsInt());
+                    project.setBlock(pos, blockArg);
+                    GroupProject.save(server, project);
+                    return "Added " + blockArg + " at (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ()
+                        + ") to the shared design. The design now has " + project.size() + " block(s).";
+                }
+                case "build_next": {
+                    if (project == null || project.isEmpty()) {
+                        return "There's no shared design to build yet. Use group_project design to add blocks.";
+                    }
+                    if (!project.isBuilder(npc.getUUID())) {
+                        return "You're not a builder for this project. Use group_project join to sign up.";
+                    }
+                    return buildNextFromDesign(project);
+                }
+                case "status": {
+                    if (project == null) {
+                        return "There's no active group project right now.";
+                    }
+                    final StringBuilder sb = new StringBuilder("Group project: \"" + project.goal + "\". ");
+                    sb.append("Shared design has ").append(project.size()).append(" block(s). ");
+                    sb.append("Builders: ").append(project.builders.size()).append(". ");
+                    // Count how many design blocks are already placed in the world.
+                    int placed = 0;
+                    for (final Map.Entry<String, String> entry : project.blocks.entrySet()) {
+                        final String[] parts = entry.getKey().split(",");
+                        if (parts.length == 3) {
+                            try {
+                                final net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(
+                                    Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), Integer.parseInt(parts[2]));
+                                if (!npc.level().getBlockState(pos).isAir()) {
+                                    placed++;
+                                }
+                            } catch (final NumberFormatException ignored) {
+                                // skip malformed
+                            }
+                        }
+                    }
+                    sb.append("Placed so far: ").append(placed).append("/").append(project.size()).append(".");
+                    return sb.toString();
+                }
+                default:
+                    return "Error: 'action' must be set_goal, join, design, build_next, or status.";
+            }
+        }
+
+        /**
+         * Places the next block of the shared design that isn't yet in the world, if the NPC has the
+         * material and can reach the spot. Returns a status message.
+         */
+        private String buildNextFromDesign(final GroupProject project) {
+            final net.minecraft.world.level.Level level = npc.level();
+            final Region protectedRegions = Region.load(server);
+            for (final Map.Entry<String, String> entry : project.blocks.entrySet()) {
+                final String[] parts = entry.getKey().split(",");
+                if (parts.length != 3) {
+                    continue;
+                }
+                int x, y, z;
+                try {
+                    x = Integer.parseInt(parts[0]);
+                    y = Integer.parseInt(parts[1]);
+                    z = Integer.parseInt(parts[2]);
+                } catch (final NumberFormatException e) {
+                    continue;
+                }
+                final net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(x, y, z);
+
+                // Skip if already placed.
+                if (!level.getBlockState(pos).isAir()) {
+                    continue;
+                }
+
+                // Resolve the block to place.
+                final net.minecraft.resources.Identifier blockId = net.minecraft.resources.Identifier.parse(entry.getValue());
+                final net.minecraft.world.level.block.Block block = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId);
+                if (block == null) {
+                    continue; // Unknown block in the design; skip.
+                }
+
+                // Reach check.
+                final double reach = 5.0;
+                if (pos.distToCenterSqr(npc.position()) > reach * reach) {
+                    return "The next spot (" + x + ", " + y + ", " + z + ") is too far. Move closer (within "
+                        + (int) reach + " blocks) and call build_next again.";
+                }
+                final String protectedMessage = territoryBlockMessage(level, pos, protectedRegions);
+                if (protectedMessage != null) {
+                    return protectedMessage;
+                }
+                final String obstruction = placementObstruction(level, pos, block.defaultBlockState());
+                if (obstruction != null) {
+                    return obstruction;
+                }
+
+                // Find the block item in the NPC's inventory.
+                int foundSlot = -1;
+                for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
+                    final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, slot);
+                    if (!stack.isEmpty() && stack.getItem() instanceof net.minecraft.world.item.BlockItem blockItem
+                            && blockItem.getBlock() == block) {
+                        foundSlot = slot;
+                        break;
+                    }
+                }
+                if (foundSlot < 0) {
+                    return "I don't have " + entry.getValue() + " to place the next block. Gather it first.";
+                }
+
+                // Place it.
+                if (level.setBlock(pos, block.defaultBlockState(), 3, 512)) {
+                    final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, foundSlot);
+                    stack.shrink(1);
+                    NpcData.setItem(npc, foundSlot, stack);
+                    if (npc.level().getServer() != null) {
+                        NpcFileStorage.save(npc.level().getServer(), npc);
+                    }
+                    NpcData.addSkillXp(npc, NpcData.SKILL_BUILDING, 5);
+                    return "Placed " + entry.getValue() + " at (" + x + ", " + y + ", " + z
+                        + ") — contributing to the group project. Call build_next to place more.";
+                }
+            }
+            return "The shared design looks complete (or I can't reach any missing blocks right now).";
+        }
+    }
+
+    /** Record and read shared, dimension-aware spatial knowledge for the crew. */
+    private final class WorldKnowledgeTool implements Tool {
+        @Override
+        public String name() {
+            return "world_knowledge";
+        }
+
+        @Override
+        public String description() {
+            return "Record or list SHARED world locations known by the whole AI Player crew: landmarks, "
+                + "resources, hazards, and waypoints. Records include dimension and coordinates; nearby "
+                + "resources and hazards are also saved automatically when discovered.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject action = new JsonObject();
+            action.addProperty("type", "string");
+            final JsonArray actions = new JsonArray();
+            actions.add("record");
+            actions.add("list");
+            action.addProperty("enum", "");
+            action.add("enum", actions);
+            action.addProperty("description", "record a shared location or list known locations.");
+            properties.add("action", action);
+
+            final JsonObject category = new JsonObject();
+            category.addProperty("type", "string");
+            final JsonArray categories = new JsonArray();
+            categories.add(WorldKnowledge.CATEGORY_LANDMARK);
+            categories.add(WorldKnowledge.CATEGORY_RESOURCE);
+            categories.add(WorldKnowledge.CATEGORY_HAZARD);
+            categories.add(WorldKnowledge.CATEGORY_WAYPOINT);
+            category.add("enum", categories);
+            category.addProperty("description", "For record: landmark, resource, hazard, or waypoint (default landmark).");
+            properties.add("category", category);
+
+            final JsonObject description = new JsonObject();
+            description.addProperty("type", "string");
+            description.addProperty("description", "For record: what is at this location (e.g. 'village', 'coal vein', 'lava pool', 'our base').");
+            properties.add("description", description);
+
+            for (final String coordinate : new String[] {"x", "y", "z"}) {
+                final JsonObject property = new JsonObject();
+                property.addProperty("type", "integer");
+                property.addProperty("description", "Optional location coordinate; provide x, y, and z together. Defaults to your current position.");
+                properties.add(coordinate, property);
+            }
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("action");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String action = arguments.has("action") ? arguments.get("action").getAsString().toLowerCase() : "";
+            final WorldKnowledge knowledge = WorldKnowledge.load(server);
+
+            switch (action) {
+                case "record": {
+                    final String desc = arguments.has("description") ? arguments.get("description").getAsString() : "";
+                    if (desc.isEmpty()) {
+                        return "Error: 'description' is required for record (what is this place?).";
+                    }
+                    final boolean hasX = arguments.has("x");
+                    final boolean hasY = arguments.has("y");
+                    final boolean hasZ = arguments.has("z");
+                    final int coordinateCount = (hasX ? 1 : 0) + (hasY ? 1 : 0) + (hasZ ? 1 : 0);
+                    if (coordinateCount != 0 && coordinateCount != 3) {
+                        return "Error: provide all of x, y, and z, or omit all three to use your current position.";
+                    }
+                    final net.minecraft.core.BlockPos pos = hasX
+                        ? new net.minecraft.core.BlockPos(
+                            arguments.get("x").getAsInt(), arguments.get("y").getAsInt(), arguments.get("z").getAsInt())
+                        : npc.blockPosition();
+                    final String category = arguments.has("category")
+                        ? arguments.get("category").getAsString().toLowerCase() : WorldKnowledge.CATEGORY_LANDMARK;
+                    if (!java.util.Set.of(WorldKnowledge.CATEGORY_LANDMARK, WorldKnowledge.CATEGORY_RESOURCE,
+                            WorldKnowledge.CATEGORY_HAZARD, WorldKnowledge.CATEGORY_WAYPOINT).contains(category)) {
+                        return "Error: category must be landmark, resource, hazard, or waypoint.";
+                    }
+                    final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
+                    final String dimension = npc.level().dimension().identifier().toString();
+                    final net.minecraft.world.level.block.state.BlockState recordedState =
+                        npc.level().getBlockState(pos);
+                    if (WorldKnowledge.CATEGORY_RESOURCE.equals(category) && recordedState.isAir()) {
+                        return "Error: a resource record must point to a non-air block; provide the resource block coordinates.";
+                    }
+                    final String blockId = WorldKnowledge.CATEGORY_RESOURCE.equals(category)
+                        ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(recordedState.getBlock()).toString()
+                        : "";
+                    final boolean changed = knowledge.addRecord(new WorldKnowledge.LocationRecord(
+                        category, desc, dimension, pos, npcName, blockId));
+                    if (changed) {
+                        WorldKnowledge.save(server, knowledge);
+                    }
+                    return "Recorded shared " + category + " \"" + desc + "\" at " + dimension + " ("
+                        + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ").";
+                }
+                case "list": {
+                    if (knowledge.records.isEmpty()) {
+                        return "No shared locations recorded yet. Use world_knowledge record or discover resources and hazards.";
+                    }
+                    final String currentDimension = npc.level().dimension().identifier().toString();
+                    final java.util.List<WorldKnowledge.LocationRecord> shownRecords = knowledge.records.stream()
+                        .sorted(java.util.Comparator
+                            .comparingInt((WorldKnowledge.LocationRecord record) ->
+                                record.dimension.equals(currentDimension) ? 0 : 1)
+                            .thenComparingDouble(record -> record.pos().distSqr(npc.blockPosition())))
+                        .limit(64)
+                        .toList();
+                    final StringBuilder sb = new StringBuilder("Known shared locations (" + knowledge.records.size()
+                        + "; showing up to " + shownRecords.size() + ", nearest/current dimension first):\n");
+                    for (final WorldKnowledge.LocationRecord record : shownRecords) {
+                        sb.append("- [").append(record.category).append("] ").append(record.description)
+                            .append(" at ").append(record.dimension.isEmpty() ? "unknown dimension" : record.dimension)
+                            .append(" (").append(record.x).append(", ").append(record.y).append(", ")
+                            .append(record.z).append(")");
+                        if (record.stale) {
+                            sb.append(" [stale; needs rechecking]");
+                        }
+                        if (!record.discoveredBy.isEmpty()) {
+                            sb.append(" [found by ").append(record.discoveredBy).append("]");
+                        }
+                        sb.append('\n');
+                    }
+                    return sb.toString();
+                }
+                default:
+                    return "Error: 'action' must be record or list.";
+            }
+        }
+    }
+
+    /**
+     * region — claim and manage a protected REGION of the world. A region engages (becomes protected
+     * and a coordination spot) when its owner/members are present, and disengages when they leave.
+     * Actions:
+     *   claim — claim the area around you as a region (with a name and radius).
+     *   list  — see all claimed regions.
+     *   join  — add yourself as a member of a named region.
+     * Regions protect the area from outsiders and give the crew a place to gather/coordinate.
+     */
+    private final class RegionTool implements Tool {
+        @Override
+        public String name() {
+            return "region";
+        }
+
+        @Override
+        public String description() {
+            return "Claim and manage a protected REGION. Actions: claim (claim the area around you as "
+                + "a named region), list (see all regions), join (add yourself to a named region). A "
+                + "region engages when its owner/members are present and protects the area.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            final JsonObject action = new JsonObject();
+            action.addProperty("type", "string");
+            final JsonArray actions = new JsonArray();
+            actions.add("claim");
+            actions.add("list");
+            actions.add("join");
+            action.addProperty("enum", "");
+            action.add("enum", actions);
+            action.addProperty("description", "claim, list, or join a region.");
+            properties.add("action", action);
+
+            final JsonObject name = new JsonObject();
+            name.addProperty("type", "string");
+            name.addProperty("description", "For claim/join: the region name.");
+            properties.add("name", name);
+
+            final JsonObject radius = new JsonObject();
+            radius.addProperty("type", "integer");
+            radius.addProperty("description", "For claim: the region radius in blocks (default 8, max 32).");
+            properties.add("radius", radius);
+
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("action");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String action = arguments.has("action") ? arguments.get("action").getAsString().toLowerCase() : "";
+            final Region region = Region.load(server);
+            final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
+
+            switch (action) {
+                case "claim": {
+                    final String name = arguments.has("name") && !arguments.get("name").getAsString().isEmpty()
+                        ? arguments.get("name").getAsString() : npcName + "'s region";
+                    int radius = arguments.has("radius") ? arguments.get("radius").getAsInt() : 8;
+                    radius = Math.max(2, Math.min(32, radius));
+                    final Region.Claim claim = new Region.Claim(name, npc.blockPosition(), radius, npcName);
+                    claim.members.add(npc.getUUID());
+                    region.addClaim(claim);
+                    Region.save(server, region);
+                    return "Claimed region \"" + name + "\" (radius " + radius + ") centered at ("
+                        + npc.blockPosition().getX() + ", " + npc.blockPosition().getY() + ", "
+                        + npc.blockPosition().getZ() + "). It engages when you or members are present.";
+                }
+                case "join": {
+                    final String name = arguments.has("name") ? arguments.get("name").getAsString() : "";
+                    final Region.Claim claim = region.findByName(name);
+                    if (claim == null) {
+                        return "No region named \"" + name + "\" exists. Use region list to see the regions.";
+                    }
+                    claim.members.add(npc.getUUID());
+                    Region.save(server, region);
+                    return "Joined region \"" + claim.name + "\" as a member.";
+                }
+                case "list": {
+                    if (region.claims.isEmpty()) {
+                        return "No regions claimed yet. Use region claim to claim an area.";
+                    }
+                    final StringBuilder sb = new StringBuilder("Claimed regions (" + region.claims.size() + "):\n");
+                    for (final Region.Claim claim : region.claims) {
+                        sb.append("- ").append(claim.name).append(" (owner: ").append(claim.owner)
+                            .append(", radius ").append(claim.radius).append(", members: ").append(claim.members.size())
+                            .append(") at (").append(claim.centerX).append(", ").append(claim.centerY)
+                            .append(", ").append(claim.centerZ).append(")\n");
+                    }
+                    return sb.toString();
+                }
+                default:
+                    return "Error: 'action' must be claim, list, or join.";
+            }
+        }
+    }
+
+    /**
+     * fish — let the NPC fish in nearby water to gather food (fish). The NPC needs a fishing rod and
+     * water nearby; it casts a line and reels in a fish. This gives
      * the NPC a renewable food source beyond farming/gathering.
      */
     private final class FishingTool implements Tool {
@@ -2839,7 +4780,8 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Fish in nearby water to gather food (fish). You need to be near water. The NPC casts "
+            return "Fish in nearby water to gather food (fish). You need a fishing rod in your inventory "
+                + "and water nearby. The NPC casts "
                 + "a line and reels in a fish after a moment. A renewable food source beyond farming.";
         }
 
@@ -2858,8 +4800,13 @@ public final class NpcToolRegistry {
                 return "There's no water nearby to fish in. Find some water and try again.";
             }
 
-            // Find a fishing rod in the NPC's inventory (or allow bare-handed "fishing" as a fallback
-            // so the tool is usable even without a rod, for simplicity).
+            if (!NpcManager.equipActionItem(npc,
+                    stack -> NpcManager.itemPathEndsWith(stack, "fishing_rod"))) {
+                return "You need a fishing rod in your inventory before you can fish.";
+            }
+            npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+                net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+
             // Cast the line: spawn a FishingHook owned by the NPC, aimed at the water.
             final net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) npc.level();
             final net.minecraft.world.entity.projectile.FishingHook hook =
@@ -3142,8 +5089,11 @@ public final class NpcToolRegistry {
 
             final net.minecraft.world.level.Level level = npc.level();
             final net.minecraft.core.BlockPos origin = npc.blockPosition();
+            final Region protectedRegions = Region.load(server);
             int repaired = 0;
             int missingMaterial = 0;
+            int skippedUnsafeBlocks = 0;
+            int failedPlacements = 0;
             final java.util.Set<String> neededMaterials = new java.util.LinkedHashSet<>();
 
             // Compare the blueprint to the world: find blocks that are missing or wrong.
@@ -3166,11 +5116,23 @@ public final class NpcToolRegistry {
                 if (currentState.is(expectedBlock)) {
                     continue;
                 }
+                if (territoryBlockMessage(level, pos, protectedRegions) != null) {
+                    skippedUnsafeBlocks++;
+                    continue;
+                }
                 // The block is missing or wrong: try to repair it.
                 if (hasMaterial(expectedBlock)) {
-                    consumeMaterial(expectedBlock);
-                    level.setBlock(pos, expectedBlock.defaultBlockState(), 3);
-                    repaired++;
+                    final net.minecraft.world.level.block.state.BlockState expectedState = expectedBlock.defaultBlockState();
+                    if (placementObstruction(level, pos, expectedState) != null) {
+                        skippedUnsafeBlocks++;
+                        continue;
+                    }
+                    if (level.setBlock(pos, expectedState, 3)) {
+                        consumeMaterial(expectedBlock);
+                        repaired++;
+                    } else {
+                        failedPlacements++;
+                    }
                 } else {
                     missingMaterial++;
                     neededMaterials.add(expectedId);
@@ -3192,7 +5154,20 @@ public final class NpcToolRegistry {
                 report.append("But ").append(missingMaterial).append(" more block(s) need material you don't have: ")
                     .append(String.join(", ", neededMaterials)).append(". Gather those and repair again.");
             }
-            if (repaired == 0 && missingMaterial == 0) {
+            if (skippedUnsafeBlocks > 0) {
+                if (report.length() > 0) {
+                    report.append(" ");
+                }
+                report.append("Skipped ").append(skippedUnsafeBlocks)
+                    .append(" block(s) in protected or occupied spaces.");
+            }
+            if (failedPlacements > 0) {
+                if (report.length() > 0) {
+                    report.append(" ");
+                }
+                report.append("Could not place ").append(failedPlacements).append(" block(s).");
+            }
+            if (repaired == 0 && missingMaterial == 0 && skippedUnsafeBlocks == 0 && failedPlacements == 0) {
                 report.append("Your structure matches the blueprint — nothing to repair.");
             }
             return report.toString();
@@ -3308,7 +5283,8 @@ public final class NpcToolRegistry {
                     for (int dz = -SCAN_RADIUS; dz <= SCAN_RADIUS; dz += step) {
                         final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
                         final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
-                        if (!state.isAir() && matcher.test(state.getBlock()) && hasLineOfSight(level, origin, pos)) {
+                        if (!state.isAir() && matcher.test(state.getBlock())
+                                && NpcToolRegistry.this.hasLineOfSight(level, npc, pos)) {
                             matches.add(pos);
                         }
                     }
@@ -3323,6 +5299,10 @@ public final class NpcToolRegistry {
             matches.sort((a, b) -> Double.compare(a.distSqr(origin), b.distSqr(origin)));
             final StringBuilder sb = new StringBuilder();
             sb.append("Found ").append(matches.size()).append(" ").append(displayName).append(" block(s) within 8 chunks. Nearest:");
+            final WorldKnowledge knowledge = WorldKnowledge.load(server);
+            final String dimension = level.dimension().identifier().toString();
+            final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
+            boolean knowledgeChanged = false;
             int reported = 0;
             for (final net.minecraft.core.BlockPos pos : matches) {
                 if (reported >= MAX_RESULTS) {
@@ -3330,53 +5310,19 @@ public final class NpcToolRegistry {
                 }
                 final double dist = Math.sqrt(pos.distSqr(origin));
                 sb.append("\n - (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ") ~" + String.format("%.0f", dist) + " blocks away");
+                final String blockId = net.minecraft.core.registries.BuiltInRegistries.BLOCK
+                    .getKey(level.getBlockState(pos).getBlock()).toString();
+                knowledgeChanged |= knowledge.addRecord(new WorldKnowledge.LocationRecord(
+                    WorldKnowledge.CATEGORY_RESOURCE, displayName, dimension, pos, npcName, blockId));
                 reported++;
+            }
+            if (knowledgeChanged) {
+                WorldKnowledge.save(server, knowledge);
             }
             sb.append("\nWalk to the nearest one (use move with to_x/to_y/to_z) and gather it.");
             return sb.toString();
         }
 
-        /**
-         * Returns true if there's a clear line of sight from the NPC's eyes to the target block — i.e.
-         * no solid, opaque block blocks the view. This prevents the NPC from "cheating" by knowing
-         * about resources hidden behind stone/cobblestone/walls. Uses a simple raycast stepping from
-         * the NPC toward the target; if any solid block is hit before reaching it, there's no LOS.
-         */
-        private boolean hasLineOfSight(final net.minecraft.world.level.Level level, final net.minecraft.core.BlockPos from,
-                                       final net.minecraft.core.BlockPos to) {
-            final net.minecraft.world.phys.Vec3 fromVec = net.minecraft.world.phys.Vec3.atCenterOf(from.above()); // eye level
-            final net.minecraft.world.phys.Vec3 toVec = net.minecraft.world.phys.Vec3.atCenterOf(to);
-            final double dx = toVec.x - fromVec.x;
-            final double dy = toVec.y - fromVec.y;
-            final double dz = toVec.z - fromVec.z;
-            final double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            if (distance < 0.001) {
-                return true;
-            }
-            // Step along the ray in small increments; if we hit a solid opaque block before the target,
-            // there's no line of sight.
-            final double stepSize = 0.5;
-            final int steps = (int) Math.ceil(distance / stepSize);
-            for (int i = 1; i < steps; i++) {
-                final double t = (double) i / steps;
-                final net.minecraft.core.BlockPos check = new net.minecraft.core.BlockPos(
-                    (int) Math.floor(fromVec.x + dx * t),
-                    (int) Math.floor(fromVec.y + dy * t),
-                    (int) Math.floor(fromVec.z + dz * t)
-                );
-                // Skip the target block itself and its immediate vicinity.
-                if (check.equals(to)) {
-                    continue;
-                }
-                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(check);
-                if (!state.isAir() && state.isSolid()) {
-                    // A solid block blocks the view (transparent blocks like glass/leaves/water are not
-                    // solid, so they don't block sight — good enough for fairness).
-                    return false;
-                }
-            }
-            return true;
-        }
     }
 
     /**
@@ -3385,7 +5331,7 @@ public final class NpcToolRegistry {
      * block type, breaks them all (collecting the drops), and reports what it gathered. This is how
      * the NPC efficiently gathers wood/stone/dirt for building.
      */
-    private final class GatherTool implements Tool {
+    private final class GatherTool implements TimedMiningTool {
         /** How far (in blocks) from the NPC to scan for the target resource. */
         private static final int SCAN_RADIUS = 8;
         /** Safety cap on how many blocks one gather call will break. */
@@ -3398,10 +5344,10 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Gather a whole resource in one action — e.g. chop down an entire tree, or mine a "
-                + "vein of stone — instead of breaking it block by block. Scans a radius around you for "
-                + "the target block and breaks them all, collecting the drops. Use 'wood' or 'logs' to "
-                + "chop trees, 'stone'/'cobblestone' for stone, 'dirt' for dirt, or any block name.";
+            return "Queue nearby blocks of one resource and mine them one at a time. Wood searches include "
+                + "tall tree trunks. If a block is too far away, I walk to a safe position beside it; if it "
+                + "remains occluded, I skip it instead of retrying forever. Move around and gather again to rescan. "
+                + "Use 'wood'/'logs', 'stone'/'cobblestone', 'dirt', or an exact block name.";
         }
 
         @Override
@@ -3422,10 +5368,10 @@ public final class NpcToolRegistry {
         }
 
         @Override
-        public String execute(final JsonObject arguments) {
+        public CompletableFuture<String> executeAsync(final JsonObject arguments) {
             final String resource = arguments.has("resource") ? arguments.get("resource").getAsString().trim().toLowerCase() : "";
             if (resource.isEmpty()) {
-                return "Error: 'resource' is required (e.g. 'wood', 'stone', 'dirt').";
+                return CompletableFuture.completedFuture("Error: 'resource' is required (e.g. 'wood', 'stone', 'dirt').");
             }
 
             final net.minecraft.world.level.Level level = npc.level();
@@ -3435,17 +5381,19 @@ public final class NpcToolRegistry {
             // otherwise try to resolve the given name to a block.
             final java.util.function.Predicate<net.minecraft.world.level.block.Block> matcher;
             final String displayName;
-            if (resource.equals("wood") || resource.equals("logs") || resource.equals("log")) {
+            final boolean gatheringWood =
+                resource.equals("wood") || resource.equals("logs") || resource.equals("log");
+            if (gatheringWood) {
                 matcher = block -> block.defaultBlockState().is(net.minecraft.tags.BlockTags.LOGS);
                 displayName = "wood (logs)";
             } else {
                 final net.minecraft.resources.Identifier blockId = resolveBlockId(resource);
                 if (blockId == null) {
-                    return "Error: I don't recognize the resource '" + resource + "'. Try 'wood', 'stone', 'dirt', or an exact block name.";
+                    return CompletableFuture.completedFuture("Error: I don't recognize the resource '" + resource + "'. Try 'wood', 'stone', 'dirt', or an exact block name.");
                 }
                 final net.minecraft.world.level.block.Block targetBlock = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId);
                 if (targetBlock == null) {
-                    return "Error: couldn't find a block named '" + resource + "'.";
+                    return CompletableFuture.completedFuture("Error: couldn't find a block named '" + resource + "'.");
                 }
                 matcher = block -> block == targetBlock;
                 displayName = resource;
@@ -3461,19 +5409,24 @@ public final class NpcToolRegistry {
             // If there's no queue yet (or it's empty), scan and build one (sorted nearest-first).
             if (state != null && state.gatherQueue.isEmpty()) {
                 final java.util.List<net.minecraft.core.BlockPos> found = new java.util.ArrayList<>();
+                final int minDy = gatheringWood ? -8 : -1;
+                final int maxDy = gatheringWood ? 24 : 3;
                 for (int dx = -radius; dx <= radius; dx++) {
-                    for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dy = minDy; dy <= maxDy; dy++) {
                         for (int dz = -radius; dz <= radius; dz++) {
                             final net.minecraft.core.BlockPos pos = origin.offset(dx, dy, dz);
+                            if (pos.equals(origin.below())) {
+                                continue;
+                            }
                             final net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
-                            if (!st.isAir() && matcher.test(st.getBlock())) {
+                            if (!st.isAir() && matcher.test(st.getBlock()) && hasLineOfSight(level, npc, pos)) {
                                 found.add(pos);
                             }
                         }
                     }
                 }
                 if (found.isEmpty()) {
-                    return "I couldn't find any " + displayName + " within " + SCAN_RADIUS + " blocks of me. Try moving closer to one.";
+                    return CompletableFuture.completedFuture("I couldn't find any " + displayName + " within " + SCAN_RADIUS + " blocks of me. Try moving closer to one.");
                 }
                 // Sort nearest-first and cap the queue at MAX_BLOCKS.
                 found.sort((a, b) -> Double.compare(a.distSqr(origin), b.distSqr(origin)));
@@ -3484,52 +5437,40 @@ public final class NpcToolRegistry {
 
             // Mine the next block in the queue (one per call), with the break animation/particles/sound.
             if (state == null || state.gatherQueue.isEmpty()) {
-                return "I have nothing queued to gather. Call gather again with a resource to queue up blocks.";
+                return CompletableFuture.completedFuture("I have nothing queued to gather. Call gather again with a resource to queue up blocks.");
             }
-            net.minecraft.core.BlockPos next = state.gatherQueue.poll();
-            // Skip any queued blocks that are no longer there (e.g. already gone).
-            while (next != null && level.getBlockState(next).isAir()) {
-                next = state.gatherQueue.poll();
+            net.minecraft.core.BlockPos next = state.gatherQueue.peekFirst();
+            // Skip any queued blocks that are no longer there (e.g. already gone) OR that belong to
+            // another AI Player's territory (so gathering doesn't destroy someone else's build).
+            while (next != null
+                    && (level.getBlockState(next).isAir()
+                        || NpcManager.getTerritoryOwner(level, next, npc.getUUID()) != null)) {
+                state.gatherQueue.pollFirst();
+                next = state.gatherQueue.peekFirst();
             }
             if (next == null) {
-                return "I've finished gathering the queued " + displayName + " blocks.";
+                return CompletableFuture.completedFuture("I've finished gathering the queued " + displayName + " blocks.");
             }
 
-            final String brokenName = level.getBlockState(next).getBlock().getName().getString();
-            if (!level.destroyBlock(next, true, npc, 0)) {
-                return "Failed to mine the " + brokenName + ".";
+            final String approachResult = approachBlockForMining(next);
+            if (approachResult != null) {
+                return CompletableFuture.completedFuture(approachResult);
             }
-            NpcData.addExhaustion(npc, 0.005F);
-
-            // Gather the dropped items into the NPC's inventory.
-            final net.minecraft.world.phys.AABB area = npc.getBoundingBox().inflate(radius + 2.0, radius + 2.0, radius + 2.0);
-            int collected = 0;
-            for (final net.minecraft.world.entity.item.ItemEntity itemEntity :
-                    level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area, e -> !e.isRemoved())) {
-                final net.minecraft.world.item.ItemStack stack = itemEntity.getItem();
-                if (stack.isEmpty()) {
-                    continue;
-                }
-                final int leftover = NpcData.addItem(npc, stack);
-                if (leftover <= 0) {
-                    itemEntity.discard();
-                    collected++;
-                } else if (leftover < stack.getCount()) {
-                    itemEntity.setItem(stack.copyWithCount(leftover));
-                    collected++;
-                }
+            if (!hasLineOfSight(level, npc, next)) {
+                state.gatherQueue.pollFirst();
+                return CompletableFuture.completedFuture("Skipped the queued " + displayName + " block at (" + next.getX() + ", "
+                    + next.getY() + ", " + next.getZ() + ") because it is still occluded from this position. "
+                    + "Call gather again to continue; after the queue, move around the tree and rescan for remaining logs.");
             }
 
-            if (npc.level().getServer() != null) {
-                NpcFileStorage.save(npc.level().getServer(), npc);
-            }
-            // Practice makes perfect: mining improves the NPC's mining skill.
-            NpcData.addSkillXp(npc, NpcData.SKILL_MINING, 5);
+            final net.minecraft.world.level.block.state.BlockState nextState = level.getBlockState(next);
+            equipMiningTool(nextState);
+            return NpcManager.beginMining(npc, next, true, displayName, radius + 2, 5);
+        }
 
-            final int remaining = state.gatherQueue.size();
-            return "Mined the " + brokenName + " and collected " + collected + " item stack(s)."
-                + (remaining > 0 ? " (" + remaining + " more " + displayName + " block(s) queued — call gather again to keep mining.)"
-                                 : " (queue complete.)");
+        @Override
+        public String execute(final JsonObject arguments) {
+            return "Mining must be started through the timed mining dispatcher.";
         }
 
         /** Resolves a resource name to a block registry id, trying common suffixes. Returns null if not found. */
@@ -3747,10 +5688,8 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Run a harmless, local Minecraft command (without the leading slash) and get its "
-                + "output back. Good for inspecting your own state, e.g. 'data get entity @s Inventory'. "
-                + "Server-changing commands (time, weather, give, tp, summon, kill, setblock, fill, etc.) "
-                + "are blocked — use the dedicated tools (mine_block, place_block, eat, say) instead.";
+            return "Inspect your own entity data with a read-only command such as "
+                + "'data get entity @s Inventory'. Only the 'data get entity @s' command form is allowed.";
         }
 
         @Override
@@ -3777,11 +5716,8 @@ public final class NpcToolRegistry {
                 return "Error: 'command' is required.";
             }
 
-            // Block server-changing / admin commands. The NPC should only inspect its own local state.
-            final String root = command.split("\\s+", 2)[0].toLowerCase();
-            if (BLOCKED_COMMAND_ROOTS.contains(root)) {
-                return "Error: the command '/" + root + "' is blocked for AI Players (server-changing commands "
-                    + "are not allowed). Use the dedicated tools (mine_block, place_block, eat, say) instead.";
+            if (!isAllowedInspectionCommand(command)) {
+                return "Error: only read-only 'data get entity @s' inspections are allowed.";
             }
 
             try {

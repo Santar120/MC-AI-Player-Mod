@@ -20,6 +20,8 @@ bubbles** (like a villager) instead of spamming chat.
 **Autonomy & mind**
 - LLM-driven decision loop (perceive → think → act, with tool use)
 - Persistent session memory + long-term REM-style memory with a compaction/"sleep" cycle
+- Shared, dimension-aware spatial memory in `AI-player/world-knowledge.json`: resource searches and
+  cave exploration record discoveries; NPCs can also record landmarks and waypoints
 - Plans: set multi-step goals, work through them across turns, replan when reality diverges
 - Personality (24 types), mood, needs (hunger, comfort, social), and skills that grow with use
 - Relationships: friend / enemy / follow, plus self-protection and cooperation between NPCs
@@ -28,6 +30,7 @@ bubbles** (like a villager) instead of spamming chat.
 - Raycast-based vision with line-of-sight checks — the NPC **cannot see through walls**
 - `find_resource` scans nearby chunks for materials but only reports what it can actually see
 - Observational learning: it notices blocks being broken/placed around it
+- Rolling sparse 3D terrain lattice from confirmed 11x11 scans; same-chunk sharing, eight-chunk eviction
 
 **Action (30+ tools)**
 - Movement: relative and point-to-point walking, jumping, smooth multi-block movement
@@ -38,6 +41,7 @@ bubbles** (like a villager) instead of spamming chat.
 
 **Quality of life**
 - In-game **config screen** (Mods → AI Player → Config) — no file editing needed
+- Admin spectator mode with a context/action HUD, live walk grid, and explored-lattice view
 - Auto-detection of the LLM server's real context window (so memory limits are accurate)
 - Debug mode that shows each AI cycle's context usage and session size in chat
 - `/ai-player sleepall` to put every NPC to sleep and advance the day
@@ -94,12 +98,14 @@ Settings are stored in `config/aiplayer-settings.toml` (the GUI) and synced to
 ## Commands
 
 All commands use the `/ai-player` prefix. Most operate on **the NPC you are looking at**,
-except `spawn` and `list`.
+except `spawn`, `list`, and `spectate`.
 
 | Command | Description |
 |---|---|
 | `/ai-player spawn <name>` | Spawn an NPC (uses `<name>`'s skin if it's a real player) |
 | `/ai-player list` | List all AI Players |
+| `/ai-player spectate <npc>` | Follow an NPC; use arrow keys to page through context/actions and the local grid |
+| `/ai-player spectate stop` | Return to your original position and close the trace HUD |
 | `/ai-player remove` | Remove the NPC you're looking at |
 | `/ai-player enable-autonomy` | Let the NPC think/act on its own |
 | `/ai-player disable-autonomy` | Stop the NPC's autonomy |

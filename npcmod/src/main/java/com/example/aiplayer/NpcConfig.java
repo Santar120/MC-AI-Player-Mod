@@ -17,7 +17,8 @@ import org.slf4j.LoggerFactory;
  * Global LLM configuration, stored as readable JSON at {@code <minecraft>/config/aiplayer/config.json}
  * (the standard Forge config folder), so it persists across ALL worlds rather than being tied to a
  * single world save. Holds the OpenAI-compatible server connection (base URL, model, API key) and the
- * autonomy settings (context-window sleep threshold, max tokens, parallel LLM, debug ticks).
+ * autonomy settings (context-window sleep threshold, max tokens, request timeout, parallel LLM,
+ * debug ticks).
  */
 public final class NpcConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcConfig.class);
@@ -29,12 +30,15 @@ public final class NpcConfig {
     public static final int DEFAULT_SLEEP_THRESHOLD = 80;
     /** Default max completion tokens per model step. */
     public static final int DEFAULT_MAX_TOKENS = 1024;
+    /** Maximum time to wait for one LLM response. */
+    public static final int DEFAULT_REQUEST_TIMEOUT_SECONDS = 120;
 
     private String baseUrl = "";
     private String apiKey = "";
     private String model = "";
     private int sleepThreshold = DEFAULT_SLEEP_THRESHOLD;
     private int maxTokens = DEFAULT_MAX_TOKENS;
+    private int requestTimeoutSeconds = DEFAULT_REQUEST_TIMEOUT_SECONDS;
     /** When true, each autonomous AI tick is announced in chat (debug aid to see the cycle running). */
     private boolean debugTicks = false;
     /**
@@ -93,6 +97,14 @@ public final class NpcConfig {
 
     public void setMaxTokens(final int maxTokens) {
         this.maxTokens = maxTokens;
+    }
+
+    public int getRequestTimeoutSeconds() {
+        return requestTimeoutSeconds;
+    }
+
+    public void setRequestTimeoutSeconds(final int requestTimeoutSeconds) {
+        this.requestTimeoutSeconds = Math.max(15, Math.min(600, requestTimeoutSeconds));
     }
 
     /** Returns whether autonomous AI ticks are announced in chat (debug aid). */
@@ -170,6 +182,9 @@ public final class NpcConfig {
                 if (json.has("maxTokens")) {
                     config.maxTokens = json.get("maxTokens").getAsInt();
                 }
+                if (json.has("requestTimeoutSeconds")) {
+                    config.setRequestTimeoutSeconds(json.get("requestTimeoutSeconds").getAsInt());
+                }
                 if (json.has("debugTicks")) {
                     config.debugTicks = json.get("debugTicks").getAsBoolean();
                 }
@@ -201,6 +216,7 @@ public final class NpcConfig {
             json.addProperty("model", model);
             json.addProperty("sleepThreshold", sleepThreshold);
             json.addProperty("maxTokens", maxTokens);
+            json.addProperty("requestTimeoutSeconds", requestTimeoutSeconds);
             json.addProperty("debugTicks", debugTicks);
             json.addProperty("parallelLlm", parallelLlm);
             json.addProperty("contextWindow", contextWindow);

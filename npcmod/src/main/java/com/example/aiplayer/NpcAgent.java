@@ -21,6 +21,9 @@ import org.slf4j.LoggerFactory;
  */
 public final class NpcAgent {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcAgent.class);
+    private static final int MAX_TOOL_CALLS_PER_RESPONSE = 8;
+
+    public record PreparedTurn(List<JsonObject> messages, JsonArray toolSpecs, NpcSession userMessage) {}
 
     /**
      * The context window detected from the LLM server (tokens), 0 = not yet detected. Learned once
@@ -71,13 +74,9 @@ public final class NpcAgent {
         });
     }
 
-    /** chars / 4 ~= tokens (Daily's estimateTokens). */
-    private static int estimateTokens(final String text) {
-        return Math.max(1, text.length() / 4);
-    }
-
     private final MinecraftServer server;
     private final Mannequin npc;
+    private final String displayName;
     private final NpcConfig config;
     private final LlmClient llmClient;
     private final NpcToolRegistry tools;
@@ -85,6 +84,7 @@ public final class NpcAgent {
     public NpcAgent(final MinecraftServer server, final Mannequin npc, final NpcConfig config, final LlmClient llmClient) {
         this.server = server;
         this.npc = npc;
+        this.displayName = npc.getCustomName() != null ? npc.getCustomName().getString() : "AI Player";
         this.config = config;
         this.llmClient = llmClient;
         this.tools = new NpcToolRegistry(server, npc);
@@ -96,25 +96,45 @@ public final class NpcAgent {
      * step limit is hit. Returns the NPC's final text response (may be null).
      */
     public String runTurn(final String userMessage) {
+        return runTurn(prepareTurn(userMessage));
+    }
+
+    public PreparedTurn prepareTurn(final String userMessage) {
         final List<NpcMemory> memories = NpcMemory.load(server, npc.getUUID());
         final List<NpcSession> session = NpcSession.load(server, npc.getUUID());
 
-        // Record the user message in the session.
         final NpcSession userMsg = new NpcSession(NpcSession.ROLE_USER, userMessage);
-        NpcSession.append(server, npc.getUUID(), userMsg);
         session.add(userMsg);
 
         // Build the wire: system prompt + summary + memories + history + user message.
-        final List<JsonObject> messages = buildWire(session, memories);
-        final JsonArray toolSpecs = tools.specs();
+        final List<JsonObject> messages = onServerThread(() -> buildWire(session, memories));
+        com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+            "TURN INPUT", userMessage);
+        return new PreparedTurn(messages, tools.specs(), userMsg);
+    }
 
-        int step = 0;
-        // Bounded runaway guard: the NPC can chain up to 24 tool-steps in one turn (enough to carry
-        // out a multi-step plan like "mine until stone" or "eat 3 fish"), but never loop forever.
-        final int maxSteps = 24;
-        while (step < maxSteps) {
-            step++;
+    public String runTurn(final PreparedTurn preparedTurn) {
+        NpcSession.append(server, npc.getUUID(), preparedTurn.userMessage());
+        final List<JsonObject> messages = preparedTurn.messages();
+        final JsonArray toolSpecs = preparedTurn.toolSpecs();
 
+        int stepsOutsidePlan = 0;
+        // Keep spontaneous turns bounded, but let a valid multi-step plan continue for as many
+        // sequential tool results as it needs.
+        final int maxStepsOutsidePlan = 24;
+
+        // Stuck detection tracks recent calls with the NPC's position and facing. Successful
+        // non-observation actions clear the nudge count so earlier failures do not accumulate.
+        final java.util.Deque<String> recentCalls = new java.util.ArrayDeque<>();
+        int stuckNudges = 0;
+        final int MAX_STUCK_NUDGES = 2;
+        boolean stuckSignal = false;
+
+        while (true) {
+            final boolean executingPlan = hasActivePlan();
+            if (!executingPlan && stepsOutsidePlan >= maxStepsOutsidePlan) {
+                break;
+            }
             final LlmClient.Completion completion;
             try {
                 completion = llmClient.chatCompletion(
@@ -123,10 +143,13 @@ public final class NpcAgent {
                     config.getModel(),
                     messages,
                     toolSpecs,
-                    config.getMaxTokens()
+                    config.getMaxTokens(),
+                    config.getRequestTimeoutSeconds()
                 );
             } catch (final Exception e) {
                 LOGGER.error("LLM call failed for NPC {}", npc.getUUID(), e);
+                com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                    "LLM ERROR", e.getMessage());
                 final NpcSession errorMsg = new NpcSession(NpcSession.ROLE_SYSTEM, "LLM error: " + e.getMessage());
                 NpcSession.append(server, npc.getUUID(), errorMsg);
                 return null;
@@ -138,6 +161,8 @@ public final class NpcAgent {
                 if (!text.isEmpty()) {
                     final NpcSession assistantMsg = new NpcSession(NpcSession.ROLE_ASSISTANT, text);
                     NpcSession.append(server, npc.getUUID(), assistantMsg);
+                    com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                        "NPC RESPONSE", text);
                 }
                 return text;
             }
@@ -146,7 +171,9 @@ public final class NpcAgent {
             // tool's result as a tool message.
             final JsonObject assistantMessage = new JsonObject();
             assistantMessage.addProperty("role", "assistant");
-            assistantMessage.add("content", completion.text() != null ? com.google.gson.JsonNull.INSTANCE : new com.google.gson.JsonPrimitive(""));
+            assistantMessage.add("content", completion.text() == null
+                ? com.google.gson.JsonNull.INSTANCE
+                : new com.google.gson.JsonPrimitive(completion.text()));
             final JsonArray toolCallsArray = new JsonArray();
             for (final LlmClient.ToolCall call : completion.toolCalls()) {
                 final JsonObject tc = new JsonObject();
@@ -161,8 +188,55 @@ public final class NpcAgent {
             assistantMessage.add("tool_calls", toolCallsArray);
             messages.add(assistantMessage);
 
+            final NpcSession assistantToolCall = new NpcSession(
+                NpcSession.ROLE_ASSISTANT, completion.text() == null ? "" : completion.text());
+            assistantToolCall.toolCalls = toolCallsArray.deepCopy();
+            NpcSession.append(server, npc.getUUID(), assistantToolCall);
+
+            // Execute a model-generated batch in order, never concurrently. Stop after a failed
+            // action so the model can reconsider before any later calls rely on stale assumptions.
+            int executedCalls = 0;
+            String lastCallSignature = null;
+            boolean stopBatch = false;
             for (final LlmClient.ToolCall call : completion.toolCalls()) {
-                final String result = tools.execute(call.name(), call.arguments());
+                final String result;
+                if (completion.toolCalls().size() > 1 && "advance_plan".equals(call.name())) {
+                    stopBatch = true;
+                    result = "Not executed: review the completed action results in a separate thinking cycle "
+                        + "before advancing the plan.";
+                    com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                        "TOOL SKIPPED: " + call.name(), result);
+                } else if (!stopBatch && executedCalls < MAX_TOOL_CALLS_PER_RESPONSE
+                        && (hasActivePlan() || stepsOutsidePlan + executedCalls < maxStepsOutsidePlan)) {
+                    final String positionAndFacing = onServerThread(() ->
+                        npc.blockPosition().toShortString() + "/" + npc.getDirection().getName());
+                    lastCallSignature = call.name() + '(' + call.arguments() + ")@" + positionAndFacing;
+                    com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                        "TOOL CALL: " + call.name(), call.arguments());
+                    result = tools.execute(call.name(), call.arguments());
+                    com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                        "TOOL RESULT: " + call.name(), result);
+                    executedCalls++;
+                    if (isBlockedResult(result)) {
+                        stuckSignal = true;
+                        stopBatch = true;
+                    } else if (!isObservationOnlyTool(call.name())) {
+                        stuckNudges = 0;
+                        recentCalls.clear();
+                    }
+                } else {
+                    if (executedCalls >= MAX_TOOL_CALLS_PER_RESPONSE) {
+                        result = "Not executed: the response batch limit of " + MAX_TOOL_CALLS_PER_RESPONSE
+                            + " tool calls was reached. Continue with the remaining actions in a later response.";
+                    } else if (stopBatch) {
+                        result = "Not executed: an earlier action in this batch failed or was blocked. Review its "
+                            + "result and replan before continuing.";
+                    } else {
+                        result = "Not executed: the unplanned action limit for this turn was reached.";
+                    }
+                    com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                        "TOOL SKIPPED: " + call.name(), result);
+                }
                 final JsonObject toolMessage = new JsonObject();
                 toolMessage.addProperty("role", "tool");
                 toolMessage.addProperty("tool_call_id", call.id());
@@ -171,12 +245,114 @@ public final class NpcAgent {
 
                 // Record tool activity in the session.
                 final NpcSession toolMsg = new NpcSession(NpcSession.ROLE_TOOL, result, call.name());
+                toolMsg.toolCallId = call.id();
                 NpcSession.append(server, npc.getUUID(), toolMsg);
+
             }
+
+            if (hasActivePlan()) {
+                stepsOutsidePlan = 0;
+            } else {
+                stepsOutsidePlan += executedCalls;
+            }
+
+            // Repeated blocked calls at the same position and facing trigger a nudge; stop only
+            // after the bounded nudge count is exceeded.
+            if (lastCallSignature != null) {
+                recentCalls.addLast(lastCallSignature);
+                if (recentCalls.size() > 4) {
+                    recentCalls.removeFirst();
+                }
+            }
+            if (stuckSignal && isRepeatingCall(recentCalls)) {
+                stuckNudges++;
+                if (stuckNudges > MAX_STUCK_NUDGES) {
+                    LOGGER.info("NPC {} is stuck in a loop; ending turn early after {} nudges.",
+                        npc.getUUID(), stuckNudges);
+                    com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                        "LOOP GUARD", "Repeated blocked action; ending this turn to prevent a loop.");
+                    final NpcSession stuckMsg = new NpcSession(NpcSession.ROLE_SYSTEM,
+                        "You've been repeating the same blocked action. Stop, do something different this turn.");
+                    NpcSession.append(server, npc.getUUID(), stuckMsg);
+                    return null;
+                }
+                final JsonObject nudge = new JsonObject();
+                nudge.addProperty("role", "system");
+                nudge.addProperty("content",
+                    "You keep trying the same thing and it keeps getting blocked or failing — you're going "
+                    + "in circles. STOP repeating it. Try a DIFFERENT approach: move to a new location, pick "
+                    + "a different task, or talk to someone nearby. Do not repeat your last action.");
+                messages.add(nudge);
+                stuckSignal = false;
+                continue; // Skip to the next LLM call with the nudge in context.
+            }
+            stuckSignal = false;
         }
 
-        LOGGER.warn("NPC {} hit the step limit ({} steps)", npc.getUUID(), maxSteps);
+        LOGGER.warn("NPC {} reached the unplanned turn limit ({} sequential steps)", npc.getUUID(),
+            maxStepsOutsidePlan);
+        com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+            "TURN LIMIT", "Reached the maximum number of sequential tool steps without an active plan.");
         return null;
+    }
+
+    private boolean hasActivePlan() {
+        final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+        return plan != null && NpcPlan.STATUS_ACTIVE.equals(plan.status);
+    }
+
+    /** Returns true if a tool result indicates the action was blocked/refused/failed. */
+    private static boolean isBlockedResult(final String result) {
+        if (result == null) {
+            return false;
+        }
+        final String lower = result.toLowerCase();
+        return lower.startsWith("blocked") || lower.startsWith("error") || lower.contains("couldn't")
+            || lower.contains("can't") || lower.contains("cannot") || lower.contains("no block to mine")
+            || lower.contains("too far") || lower.contains("don't have") || lower.contains("not have")
+            || lower.contains("failed") || lower.contains("nothing queued") || lower.contains("no water")
+            || lower.contains("no dirt") || lower.contains("no seeds") || lower.contains("no mature");
+    }
+
+    /** Returns true if the most recent tool call repeats one of the earlier calls in the window. */
+    private static boolean isRepeatingCall(final java.util.Deque<String> recentCalls) {
+        if (recentCalls.size() < 2) {
+            return false;
+        }
+        final String last = recentCalls.getLast();
+        int matches = 0;
+        for (final String call : recentCalls) {
+            if (call.equals(last)) {
+                matches++;
+            }
+        }
+        // The last call appears 2+ times in the recent window => repetition.
+        return matches >= 2;
+    }
+
+    private static boolean isObservationOnlyTool(final String toolName) {
+        return switch (toolName) {
+            case "perceive", "find_resource", "recall_memory", "explored_lattice" -> true;
+            default -> false;
+        };
+    }
+
+    private <T> T onServerThread(final java.util.function.Supplier<T> action) {
+        if (server.isSameThread()) {
+            return action.get();
+        }
+        try {
+            return server.submit(action).get();
+        } catch (final java.util.concurrent.ExecutionException e) {
+            final Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new RuntimeException(cause != null ? cause : e);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted while reading NPC world state", e);
+        }
     }
 
     /**
@@ -189,13 +365,23 @@ public final class NpcAgent {
         // System prompt.
         final JsonObject system = new JsonObject();
         system.addProperty("role", "system");
-        system.addProperty("content", buildSystemPrompt(memories));
+        final String passiveObservation = tools.execute("perceive", "{}");
+        com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+            "STATE", describeTraceState(npc));
+        com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+            "MISSION", describeTraceMission(server, npc));
+        com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+            "OBSERVATION", passiveObservation);
+        system.addProperty("content", buildSystemPrompt(memories)
+            + "\nCurrent server-observed surroundings:\n"
+            + passiveObservation);
         messages.add(system);
 
-        // Recent chat heard from nearby players, so the NPC can see and respond to it.
+        // Recent chat heard from nearby players AND other nearby AI Players, so the NPC can see and
+        // respond to it (this is how NPCs hold conversations with each other, not just with players).
         final java.util.List<String> recentChat = NpcManager.getRecentChat(npc.getUUID());
         if (!recentChat.isEmpty()) {
-            final StringBuilder chatSb = new StringBuilder("Recent chat from nearby players (respond to what they actually said):\n");
+            final StringBuilder chatSb = new StringBuilder("Recent chat from nearby players and other AI Players (respond to what they actually said):\n");
             for (final String line : recentChat) {
                 chatSb.append("- ").append(line).append("\n");
             }
@@ -230,17 +416,94 @@ public final class NpcAgent {
         }
 
         // Session history (non-archived user/assistant/tool messages).
-        for (final NpcSession msg : session) {
-            if (msg.archived || msg.role.equals(NpcSession.ROLE_SUMMARY)) {
-                continue;
-            }
-            final JsonObject wire = new JsonObject();
-            wire.addProperty("role", msg.role);
-            wire.addProperty("content", msg.content);
-            messages.add(wire);
-        }
+        final List<NpcSession> history = session.stream()
+            .filter(msg -> !msg.archived && !msg.role.equals(NpcSession.ROLE_SUMMARY))
+            .toList();
+        messages.addAll(NpcSession.toWireMessages(history));
 
         return messages;
+    }
+
+    private String npcName() {
+        return displayName;
+    }
+
+    public static String describeTraceState(final Mannequin npc) {
+        final net.minecraft.core.BlockPos position = npc.blockPosition();
+        return "LOCATION\n"
+            + position.toShortString() + " | " + npc.level().dimension().identifier()
+            + "\n\nVITALS\n"
+            + "Health " + String.format("%.1f/%.1f", npc.getHealth(), npc.getMaxHealth())
+            + " | Food " + NpcData.getHunger(npc) + "/20"
+            + "\nComfort " + NpcData.getComfort(npc) + "/20"
+            + " | Social " + NpcData.getSocial(npc) + "/20"
+            + "\n\nCONDITION\n" + describePassiveState(npc);
+    }
+
+    public static String describeTraceMission(final MinecraftServer server, final Mannequin npc) {
+        final StringBuilder mission = new StringBuilder();
+        final String role = NpcData.getRole(npc);
+        if (!role.isBlank()) {
+            mission.append("ROLE\n").append(role).append("\n\n");
+        }
+
+        final String goal = NpcData.getGoal(npc);
+        if (goal != null && !goal.isBlank()) {
+            mission.append("LONG-TERM GOAL\n").append(goal).append("\n\n");
+        } else {
+            mission.append("LONG-TERM GOAL\nNo personal goal has been set.\n\n");
+        }
+
+        final GroupProject groupProject = GroupProject.load(server);
+        if (groupProject != null && groupProject.active && !groupProject.goal.isBlank()) {
+            mission.append("SHARED PROJECT\n").append(groupProject.goal)
+                .append("\nBlueprint size: ").append(groupProject.size()).append(" blocks\n\n");
+        }
+
+        final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+        if (plan != null && NpcPlan.STATUS_ACTIVE.equals(plan.status)) {
+            mission.append("CURRENT PLAN\n").append(plan.goal)
+                .append("\nProgress: ").append(plan.currentStep).append("/").append(plan.steps.size())
+                .append(" subgoals complete\n");
+            if (plan.steps.isEmpty()) {
+                mission.append("No subgoals listed.\n");
+            } else {
+                mission.append("SUBGOALS\n");
+                for (int i = 0; i < plan.steps.size(); i++) {
+                    final String marker = i < plan.currentStep ? "[DONE] "
+                        : (i == plan.currentStep ? "[NOW]  " : "[NEXT] ");
+                    mission.append(marker).append(i + 1).append(". ").append(plan.steps.get(i)).append('\n');
+                }
+            }
+        } else {
+            mission.append("CURRENT PLAN\nNo active multi-step plan.");
+        }
+        return mission.toString().trim();
+    }
+
+    /** Compact world-state facts injected into every prompt without requiring a tool call. */
+    public static String describePassiveState(final Mannequin npc) {
+        final net.minecraft.core.BlockPos position = npc.blockPosition();
+        final StringBuilder state = new StringBuilder("Location: ")
+            .append(position.toShortString())
+            .append(" in ").append(npc.level().dimension().identifier()).append(". ");
+        state.append("Immediate environment: ");
+        if (npc.isInWater()) {
+            state.append("in water, air ").append(npc.getAirSupply()).append("/")
+                .append(npc.getMaxAirSupply());
+            if (npc.getAirSupply() <= npc.getMaxAirSupply() / 2) {
+                state.append(" (LOW AIR: surface immediately)");
+            }
+            state.append("; ");
+        } else {
+            state.append("not in water; ");
+        }
+        state.append(npc.onGround() ? "on ground" : "not on ground");
+        if (npc.isOnFire()) {
+            state.append("; on fire");
+        }
+        state.append("; light ").append(npc.level().getRawBrightness(position, 0)).append("/15.");
+        return state.toString();
     }
 
     /** Builds the system prompt, including the NPC's identity, survival state, and recalled memories. */
@@ -250,6 +513,8 @@ public final class NpcAgent {
         final StringBuilder sb = new StringBuilder();
         sb.append("You are ").append(name).append(", a player-like AI living in a Minecraft world. ");
         sb.append("You can move, look around, mine and gather resources, build, eat, chat with players, and remember things. ");
+        sb.append("You do not receive a live image or full map: use the nearby block/entity observations and tools, ");
+        sb.append("and do not assume hidden blocks or distant resources exist.\n");
         sb.append("Act autonomously and stay in character. Use your tools to interact with the world.\n\n");
 
         // Personality: a soft guide that nudges behavior but doesn't hard-override the LLM's agency.
@@ -273,6 +538,8 @@ public final class NpcAgent {
             sb.append(" You are HUNGRY — use the eat tool to eat food from your inventory right away.");
         }
         sb.append("\n");
+        sb.append("Passive position and immediate environment: ")
+            .append(describePassiveState(npc)).append("\n");
 
         // Needs beyond hunger: comfort (restored by sleeping in a bed) and social (restored by being
         // near other players). Low needs nudge the NPC to address them.
@@ -379,12 +646,20 @@ public final class NpcAgent {
 
         // Behavioral guidance to prevent the runaway-loop / command-abuse issues.
         sb.append("Important rules:\n");
+        sb.append("- At the start of every turn you are automatically given a fresh local grid and its material-symbol definitions; do NOT call perceive just to identify symbols. You MUST decode that legend before choosing a route or gathering target: columns are X, rows are Z, the symbol names the surface block, #symbol is a visible obstacle, and the height suffix is relative Y. Treat '?' as unknown, never as open space. If you are circling a safe patch or making no progress, choose a different route and explore toward a visible target instead of repeating the same movement.\n");
+        sb.append("- Shared spatial memory is available through world_knowledge. Use known locations to avoid rediscovering resources and hazards; record only useful landmarks and waypoints, not every ordinary block. find_resource and cave_explore save the resource and hazard locations they discover. Treat stale records as unverified and recheck them on arrival.\n");
+        sb.append("- Your short-term explored lattice is a sparse 3D cache of confirmed cells from your 11x11 grid scans. Query explored_lattice for remembered geometry; it never reveals unscanned terrain. AI Players exchange these observations only while they are in the same chunk, keep separate maps after splitting, and forget cells more than eight chunks away.\n");
         sb.append("- Do NOT repeat the same action or message you already did recently. If you already said hello, do not say it again. Vary your behavior.\n");
         sb.append("- You get a turn every few seconds. You can chain several tool-steps within a turn, and your plan persists across turns — so work through your plan step by step rather than restarting it.\n");
-        sb.append("- run_command is BLOCKED for server-changing commands (time, weather, give, tp, summon, kill, setblock, fill). It only works for inspecting your own state, e.g. 'data get entity @s Inventory'. Use mine_block/place_block/eat/say for actions.\n");
+        sb.append("- For multi-step work, make a plan first, then you may request up to ").append(MAX_TOOL_CALLS_PER_RESPONSE)
+            .append(" ordered tool actions in one response. They execute one at a time in order, but you will not see results until the batch finishes. Only batch actions whose targets and order are already clear; do not batch dependent actions or advance a plan step in the same batch as the work it represents. A failure stops the rest of the batch so you can replan. Never run actions in parallel or repeat block-breaking calls blindly. Continue an active plan across responses until it is complete.\n");
+        sb.append("- run_command only permits read-only inspection of your own entity data with 'data get entity @s'. Do not try other commands; use the dedicated tools for actions.\n");
         sb.append("- To build, you must first GATHER materials (mine wood, collect blocks). Do not expect items to appear out of nowhere.\n");
+        sb.append("- Do not dig straight down or mine the block supporting your feet. Mine only for a specific nearby resource or active plan; ");
+        sb.append("prefer surface activities, exploration, farming, forestry, crafting, building, fishing, and social interaction when appropriate.\n");
         sb.append("- When hungry, EAT food you already have (use the eat tool) instead of asking others for it.\n");
-        sb.append("- Prefer concrete actions (mine, gather, build, eat, talk) over idle 'hello' messages.\n");
+        sb.append("- Vary your actions based on your role, needs, and surroundings; do not make mining your default activity.\n");
+        sb.append("- Prefer a purposeful concrete action over idle 'hello' messages.\n");
         sb.append("- When a player talks to you, respond meaningfully to what they actually said.\n");
         sb.append("- If you get STUCK on an objective (e.g. you can't build a bed because you lack materials, or a step is blocked), ");
         sb.append("DON'T just stall or repeat the same failed action. Break the goal into SUB-GOALS and make progress on something ");
@@ -500,17 +775,22 @@ public final class NpcAgent {
      * triggers sooner. Used for the debug-tick display and the sleep gate.
      */
     public int[] computeContextUsage() {
-        final List<NpcSession> session = NpcSession.load(server, npc.getUUID());
-        int chars = 0;
-        for (final NpcSession msg : session) {
-            if (!msg.archived) {
-                chars += msg.content.length();
-            }
-        }
+        return computeContextUsage(prepareTurn(""));
+    }
+
+    public int[] computeContextUsage(final String upcomingUserMessage) {
+        return computeContextUsage(prepareTurn(upcomingUserMessage));
+    }
+
+    public int[] computeContextUsage(final PreparedTurn preparedTurn) {
+        final int requestChars = new com.google.gson.Gson().toJson(preparedTurn.messages()).length()
+            + preparedTurn.toolSpecs().toString().length();
         int windowTokens = 0;
+        int outputReserveTokens = NpcConfig.DEFAULT_MAX_TOKENS;
         int windowSource = 0; // 0 = fallback, 1 = detected from the server, 2 = manual config override
         try {
             final NpcConfig config = NpcConfig.load(server);
+            outputReserveTokens = Math.max(0, config.getMaxTokens());
             if (config.getContextWindow() > 0) {
                 windowTokens = config.getContextWindow();
                 windowSource = 2;
@@ -526,10 +806,7 @@ public final class NpcAgent {
         if (windowTokens == 0) {
             windowTokens = 8192; // Daily's fallbackContextWindow, until detection lands.
         }
-        // chars/4 ~= tokens (Daily's estimateTokens), applied to the character COUNT directly.
-        // (Never estimateTokens(String.valueOf(chars)) — that measures the length of the number's
-        // text, which is always a few characters, so usage would be pinned to ~1 token forever.)
-        final int usedTokens = Math.max(1, chars / 4);
+        final int usedTokens = Math.max(1, requestChars / 4 + outputReserveTokens);
         final int percentage = Math.min(100, (usedTokens * 100) / windowTokens);
         return new int[] {usedTokens, windowTokens, percentage, windowSource};
     }
