@@ -44,6 +44,20 @@ public final class NpcSpectatorOverlay {
         AddGuiOverlayLayersEvent.BUS.addListener(event -> event.getLayeredDraw().add(
             Identifier.withDefaultNamespace("aiplayer_spectator_trace"), new TraceLayer()));
         InputEvent.Key.BUS.addListener(event -> onKey(event.getKey(), event.getAction()));
+        InputEvent.MouseButton.Pre.BUS.addListener(event -> {
+            final Minecraft minecraft = Minecraft.getInstance();
+            if (!active || minecraft.player == null || minecraft.gui.screen() != null) {
+                return false;
+            }
+            releaseCursor(minecraft);
+            return true;
+        });
+        net.minecraftforge.event.TickEvent.ClientTickEvent.Post.BUS.addListener(event -> {
+            final Minecraft minecraft = Minecraft.getInstance();
+            if (active && minecraft.player != null && minecraft.gui.screen() == null) {
+                releaseCursor(minecraft);
+            }
+        });
         net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut.BUS.addListener(event -> clear());
     }
 
@@ -63,6 +77,10 @@ public final class NpcSpectatorOverlay {
             observation = "";
             rightPage = 0;
             EVENTS.clear();
+            final Minecraft minecraft = Minecraft.getInstance();
+            if (minecraft.player != null && minecraft.gui.screen() == null) {
+                releaseCursor(minecraft);
+            }
             return;
         }
         if (!active || !entityId.equals(npcId)) {
@@ -83,6 +101,12 @@ public final class NpcSpectatorOverlay {
             return;
         } else {
             addEvent(type, details);
+        }
+    }
+
+    private static void releaseCursor(final Minecraft minecraft) {
+        if (minecraft.mouseHandler.isMouseGrabbed()) {
+            minecraft.mouseHandler.releaseMouse();
         }
     }
 
@@ -188,7 +212,7 @@ public final class NpcSpectatorOverlay {
                 drawLatticePage(graphics, font, observation, contentXRight, y, contentWidth, bottom - 28);
             }
             graphics.fill(rightX + 1, bottom - 20, rightX + width - 1, bottom - 1, 0xE018202C);
-            graphics.text(font, "ARROWS: PAGE  |  /ai-player spectate stop",
+            graphics.text(font, "CURSOR FREE  |  ARROWS: PAGE  |  /ai-player spectate stop",
                 contentXRight, bottom - 14, 0xFFB7C7D8);
         }
 
