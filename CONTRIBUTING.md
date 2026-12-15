@@ -37,7 +37,8 @@ better prompts, documentation, and performance improvements.
    cd npcmod
    ./gradlew clean build -x test
    ```
-   The jar lands in `npcmod/build/libs/`. Drop it into your `mods/` folder to test.
+   From the repository root, the jar lands in `npcmod/build/libs/` (or `build/libs/`
+   when viewed from inside `npcmod`). Drop it into your `mods/` folder to test.
 
    > Always use `clean build` — incremental builds have produced empty jars.
 

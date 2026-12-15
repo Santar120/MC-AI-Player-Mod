@@ -43,9 +43,9 @@ command tree is built for suggestions.
 **Cause:** The mod gave no feedback when `addFreshEntity` failed, and orphaned state could linger.
 
 **Fix:**
-- `spawnNpc` now returns `null` on failure and the command reports "Failed to spawn NPC".
+- `spawnNpc` now returns `null` on failure and the command reports "Failed to spawn AI Player".
 - Stale state for a UUID is cleared before re-registering.
-- Added `/ai-player list` to inspect active NPC count.
+- `/ai-player list` shows active NPC names, UUIDs, and hunger.
 
 Note: vanilla frees the UUID on `discard()` (via `PersistentEntitySectionManager.knownUuids`), and
 each spawn generates a fresh random UUID, so UUID collisions are not the root cause.
@@ -97,7 +97,7 @@ serverLevel.getChunkSource().addTicketWithRadius(TicketType.FORCED, chunkPos, CH
 
 ## Debug Commands
 
-- `/ai-player list` — count of active tracked NPCs.
+- `/ai-player list` — active tracked NPC names, UUIDs, and hunger.
 - Check `~/Library/Application Support/minecraft/logs/latest.log` for stack traces.
 - Check `~/Library/Application Support/minecraft/crash-reports/` for crash dumps.
 

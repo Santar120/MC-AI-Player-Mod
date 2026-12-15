@@ -22,6 +22,8 @@ bubbles** (like a villager) instead of spamming chat.
 - Persistent session memory + long-term REM-style memory with a compaction/"sleep" cycle
 - Shared, dimension-aware spatial memory in `AI-player/world-knowledge.json`: resource searches and
   cave exploration record discoveries; NPCs can also record landmarks and waypoints
+- Short-term per-NPC 3D lattice from confirmed scans, shared while NPCs are in the same chunk and
+  evicted outside an eight-chunk range; this cache is runtime-only
 - Plans: set multi-step goals, work through them across turns, replan when reality diverges
 - Personality (24 types), mood, needs (hunger, comfort, social), and skills that grow with use
 - Relationships: friend / enemy / follow, plus self-protection and cooperation between NPCs
@@ -33,10 +35,11 @@ bubbles** (like a villager) instead of spamming chat.
 - Rolling sparse 3D terrain lattice from confirmed 11x11 scans; same-chunk sharing, eight-chunk eviction
 
 **Action (30+ tools)**
-- Movement: relative and point-to-point walking, jumping, smooth multi-block movement
+- Movement: relative and point-to-point walking, jumping, and small-step adjustments
 - Mining & gathering: one block at a time with a gather queue, correct tools, drops collected
 - Building: place blocks, blueprint capture + repair (remembers what it built)
 - Crafting & smelting (2×2 and 3×3), eating, equipping, trading, fishing, using items
+- Shared group projects and named regions
 - Social: speech bubbles, emotes (wave, nod, point, shrug…), giving items to players
 
 **Quality of life**
@@ -83,13 +86,18 @@ Open **Mods → AI Player → Config** in-game. Key settings:
 | **Model** | The model id to use |
 | **Sleep threshold (%)** | When context usage hits this %, the NPC "sleeps" (compacts memory) |
 | **Max tokens / step** | Cap on how many tokens the model generates per step |
-| **Parallel LLM** | How many NPCs can think at once (the context window is split among them) |
+| **Request timeout** | Maximum time to wait for one model response (15–600 seconds; default 120) |
+| **Parallel LLM** | How many NPC turns can run at once (1–16); this is not a limit on the number of NPCs in the world |
 | **Context window** | `0` = auto-detect from the server (recommended); set a number to override |
 | **Speech bubbles** | Show speech above heads instead of in chat |
 | **Debug ticks** | Announce each AI cycle in chat (for troubleshooting) |
+| **Turn pacing** | Delay between an NPC's autonomous turns (10–400 ticks; default 40) |
+| **Group huddle** | Let NPCs coordinate roles at world start |
+| **Default spawns** | Optionally spawn and configure 0–8 NPCs when a new world is created (default 0) |
 
-Settings are stored in `config/aiplayer-settings.toml` (the GUI) and synced to
-`config/aiplayer/config.json` (what the mod actually uses at runtime).
+The Forge GUI settings are stored in `config/aiplayer-settings.toml`. LLM
+connection/runtime settings are also stored in `config/aiplayer/config.json`;
+applicable GUI values are synchronized to that runtime configuration.
 
 > **Tip:** use `/ai-player config models` to list the models your server is serving.
 
@@ -97,24 +105,28 @@ Settings are stored in `config/aiplayer-settings.toml` (the GUI) and synced to
 
 ## Commands
 
-All commands use the `/ai-player` prefix. Most operate on **the NPC you are looking at**,
-except `spawn`, `list`, and `spectate`.
+All commands use the `/ai-player` prefix. NPC-targeting commands take an NPC's exact name or UUID;
+they do not rely on the crosshair. Commands that change NPC/world state require permission to use
+cheats. Spectating also requires that permission.
 
 | Command | Description |
 |---|---|
-| `/ai-player spawn <name>` | Spawn an NPC (uses `<name>`'s skin if it's a real player) |
-| `/ai-player list` | List all AI Players |
-| `/ai-player spectate <npc>` | Follow an NPC; use arrow keys to page through context/actions and the local grid |
+| `/ai-player spawn <name> [personality] [grow]` | Spawn an NPC; optional personality and growth flag |
+| `/ai-player list` | List active AI Players with UUIDs and hunger |
+| `/ai-player spectate <target>` | Follow an NPC; page through context/actions and the local grid |
 | `/ai-player spectate stop` | Return to your original position and close the trace HUD |
-| `/ai-player remove` | Remove the NPC you're looking at |
-| `/ai-player enable-autonomy` | Let the NPC think/act on its own |
-| `/ai-player disable-autonomy` | Stop the NPC's autonomy |
-| `/ai-player config` | Open/manage config (e.g. `config models`, `config set <key> <value>`) |
+| `/ai-player remove <target>` | Remove an NPC |
+| `/ai-player enable-autonomy <target>` | Let the NPC think/act on its own |
+| `/ai-player disable-autonomy <target>` | Stop the NPC's autonomy |
+| `/ai-player config show` / `/ai-player config models` | View settings or list models from the configured server |
+| `/ai-player config set <key> <value>` | Change supported LLM settings |
 | `/ai-player sleepall` | Put all NPCs to sleep and advance to the next day |
-| `/ai-player setfriend <name>` / `setenemy <name>` | Set relationships |
-| `/ai-player follow <name>` | Make an NPC follow another |
-| `/ai-player setbehavior <behavior>` | Set a basic behavior (idle, wander, jump_in_circles) |
-| `/ai-player setjump <true/false>` | Toggle jumping for jump_in_circles |
+| `/ai-player setfriend <target> <player>` / `setenemy <target> <player>` | Set relationships |
+| `/ai-player follow <target> <player>` | Make an NPC follow an online player |
+| `/ai-player setbehavior <target> <behavior>` | Set a basic behavior (idle, wander, jump_in_circles) |
+| `/ai-player setjump <target> <true/false>` | Toggle jumping for jump_in_circles |
+| `/ai-player feed <target>` / `/ai-player inventory <target>` | Feed an NPC or open its editable inventory |
+| `/ai-player setfood <target> <item-id>` | Set its automatic food item |
 
 See [docs/COMMANDS.md](docs/COMMANDS.md) for details.
 
@@ -128,7 +140,7 @@ cd MC-AI-Player-Mod/npcmod
 ./gradlew clean build -x test
 ```
 
-The output jar is at `npcmod/build/libs/`.
+From the repository root, the output jar is in `npcmod/build/libs/`.
 
 > **Note:** always use `clean build`. The `merge-source-sets` ForgeGradle option is disabled in
 > `gradle.properties` because it caused the jar task to produce empty jars.
@@ -140,11 +152,15 @@ Minecraft/Forge on first build).
 
 ## How it works (short version)
 
-- NPCs are vanilla **Mannequin** entities extended with custom data (personality, memory, plans,
-  needs, relationships) persisted per-NPC as JSON under `<world>/AI-player/<uuid>/`.
-- On each autonomous tick, the mod builds a conversation (system prompt + memory + session
+- NPCs are vanilla **Mannequin** entities with per-NPC persistent records under
+  `<world>/AI-player/<uuid>/`; longer-lived shared world knowledge is saved separately.
+- On each autonomous turn, the mod builds a conversation (system prompt + memory + session
   history), sends it to your LLM, and executes any **tool calls** the model requests (mine, move,
-  say, craft, …). This runs off the main thread so it never lags the game.
+  say, craft, …). Requests run asynchronously; world-changing actions are applied on the server
+  thread.
+- Local perception is an 11×11 X/Z walk-surface grid with a vertical search of 11 blocks in either
+  direction, not a complete 3D voxel dump. The rolling lattice remembers only scanned cells and
+  clears on server stop/removal; it is separate from persistent semantic world knowledge.
 - A **sleep/compaction** cycle summarizes old history into a continuity summary when the context
   window fills, so long-running NPCs don't blow past their token limit.
 

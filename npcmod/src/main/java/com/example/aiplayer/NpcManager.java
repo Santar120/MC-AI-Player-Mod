@@ -1445,11 +1445,12 @@ public final class NpcManager {
     }
 
     /**
-     * Respawns a dead NPC at its spawn point (or the world spawn), carrying over its inventory
-     * and hunger. The old (dead) entity is removed and a fresh one is spawned.
+     * Respawns a dead NPC at its spawn point (or the world spawn), retaining its UUID and persistent
+     * identity so its session, memories, plans, and spatial cache remain associated with it.
      */
     private static void respawnNpc(final Mannequin deadNpc, final NpcState state, final ServerLevel level) {
-        final int hunger = NpcData.getHunger(deadNpc);
+        final UUID npcUuid = deadNpc.getUUID();
+        final net.minecraft.nbt.CompoundTag persistentData = NpcData.getTag(deadNpc);
 
         // Determine the respawn position: the NPC's saved spawn point, or the world spawn.
         net.minecraft.core.BlockPos spawn = NpcData.getSpawnPoint(deadNpc);
@@ -1462,41 +1463,35 @@ public final class NpcManager {
         // Remove the dead entity.
         deadNpc.discard();
         STATES.remove(deadNpc.getUUID());
-        NpcSpatialMemory.clear(deadNpc.getUUID());
 
         // Spawn a fresh NPC at the respawn point.
         final Mannequin revived = new Mannequin(EntityTypes.MANNEQUIN, level);
+        revived.setUUID(npcUuid);
         revived.setComponent(DataComponents.PROFILE, deadNpc.getProfile());
         revived.setCustomName(deadNpc.getCustomName());
         revived.setCustomNameVisible(true);
         revived.absSnapTo(respawnPos.getX() + 0.5, respawnPos.getY(), respawnPos.getZ() + 0.5, deadNpc.getYRot(), 0.0F);
         revived.setHealth(revived.getMaxHealth());
 
-        // Carry over hunger and inventory.
-        NpcData.setHunger(revived, hunger);
+        // Preserve the full NPC profile and needs, not just hunger and inventory. Keeping the
+        // UUID also keeps its session, memories, plans, and blueprints associated with the revived entity.
+        NpcData.setTag(revived, persistentData);
         NpcData.setSpawnPoint(revived, spawn);
-        for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
-            final ItemStack item = NpcData.getItem(deadNpc, slot);
-            if (!item.isEmpty()) {
-                NpcData.setItem(revived, slot, item.copy());
-            }
-        }
 
         if (level.addFreshEntity(revived)) {
             final NpcState newState = new NpcState();
             newState.behavior = state.behavior;
             newState.radius = state.radius;
             newState.jumping = state.jumping;
+            newState.followTarget = state.followTarget;
             // Carry over the autonomy flag so a respawned NPC keeps its enabled/disabled state.
             newState.autonomous = NpcData.getAutonomous(revived);
             STATES.put(revived.getUUID(), newState);
             loadChunksForNpc(level, revived);
 
-            // Mirror the revived NPC's state to its readable JSON folder, and remove the old
-            // (dead) NPC's folder since it has a different UUID.
+            // Mirror the revived NPC's state to its existing UUID folder.
             if (level.getServer() != null) {
                 NpcFileStorage.save(level.getServer(), revived);
-                NpcFileStorage.delete(level.getServer(), deadNpc.getUUID());
             }
         }
     }
@@ -1889,16 +1884,16 @@ public final class NpcManager {
                 // NPC can climb over the bank rather than pressing against its side.
                 if (len <= 2.5) {
                     if (mannequin.onGround()) {
-                        mannequin.setDeltaMovement(dx / len * 0.30D, 0.42D, dz / len * 0.30D);
+                        mannequin.setDeltaMovement(dx / len * 0.15D, 0.42D, dz / len * 0.15D);
                     } else {
-                        mannequin.setDeltaMovement(dx / len * 0.30D, Math.max(buoyancy, 0.42D), dz / len * 0.30D);
+                        mannequin.setDeltaMovement(dx / len * 0.15D, Math.max(buoyancy, 0.42D), dz / len * 0.15D);
                     }
                     NpcData.addExhaustion(mannequin, 0.005F);
                     return;
                 }
 
                 // Deep in the middle: swim at a steady pace toward the shore.
-                final double speed = 0.20;
+                final double speed = 0.10;
                 mannequin.setDeltaMovement(dx / len * speed, buoyancy, dz / len * speed);
                 NpcData.addExhaustion(mannequin, 0.005F);
                 return;

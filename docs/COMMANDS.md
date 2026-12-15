@@ -1,180 +1,144 @@
 # Command Reference
 
-All commands use the `/ai-player` prefix. Most commands operate on **the NPC you are looking at**
-(crosshair must be on the NPC), except `spawn`, `list`, and `spectate`.
+All commands use the `/ai-player` prefix.
 
-## spawn
+## Targets and permissions
 
-```
-/ai-player spawn <name>
-```
+Commands that take `<target>` accept an AI Player's exact custom name
+(case-insensitive) or UUID. They do not select the NPC under the crosshair.
+`/ai-player list` displays active NPC names and UUIDs.
 
-Spawns a player-skinned NPC in front of you.
+Commands that change NPCs or the world, and `spectate`, require permission to
+use cheats (command permission level 2). Read-only commands such as `list`,
+`config show`, and `config models` do not require that permission.
 
-- `<name>` is used to look up a real player's skin via Mojang's profile service.
-- If the name resolves to a real player, the NPC gets **that player's skin**.
-- Otherwise it falls back to **your** skin (if run by a player), or an unresolved name-based profile.
-- The NPC is given the custom name `<name>` and a visible nametag.
+## Commands
 
-**Examples:**
-```
-/ai-player spawn Steve
-/ai-player spawn Notch
-```
-
-## setbehavior
-
-```
-/ai-player setbehavior <behavior>
-```
-
-Sets the behavior of the NPC you are looking at.
-
-| Behavior | Description |
+| Command | Description |
 |---|---|
-| `idle` | Stand still (default) |
-| `jump_in_circles` | Walk in a circle around a fixed anchor point; optionally jump |
-| `wander` | Randomly wander around |
+| `/ai-player spawn <name> [personality] [grow]` | Spawn an NPC in front of you. Optional personality must be one of the 24 supported types; `grow` accepts true/false and defaults to true. |
+| `/ai-player setbehavior <target> <behavior>` | Set a basic behavior: `idle`, `jump_in_circles`, or `wander`. Use `follow` to assign a player target. |
+| `/ai-player setfriend <target> <player>` | Mark a player as the NPC's friend. |
+| `/ai-player setenemy <target> <player>` | Mark a player as the NPC's enemy. |
+| `/ai-player follow <target> <player>` | Make the NPC follow an online player; also marks them as a friend. |
+| `/ai-player setradius <target> <radius>` | Set the `jump_in_circles` radius (1-64 blocks; default 5). |
+| `/ai-player setjump <target> <true\|false>` | Toggle jumping in `jump_in_circles` behavior. |
+| `/ai-player skin <target> <name>` | Set the NPC's skin using a Minecraft player name. |
+| `/ai-player setfood <target> <item-id>` | Choose the item the NPC auto-eats when hungry, such as `minecraft:bread`. |
+| `/ai-player feed <target>` | Restore the NPC's hunger to full (20). |
+| `/ai-player inventory <target>` | Open the NPC's editable 36-slot inventory. Inventory changes are saved. |
+| `/ai-player enable-autonomy <target>` | Enable LLM-driven autonomy for the NPC. |
+| `/ai-player disable-autonomy <target>` | Disable LLM-driven autonomy for the NPC. |
+| `/ai-player remove <target>` | Remove the NPC and delete its saved data. |
+| `/ai-player spectate <target>` | Follow an NPC with the camera and open its spectator HUD. |
+| `/ai-player spectate stop` | Return to your previous position and dimension. |
+| `/ai-player list` | List active NPCs, their UUIDs, and hunger. |
+| `/ai-player sleepall` | Put all NPCs to sleep and advance the day. |
+| `/ai-player config show` | Show the current LLM connection settings; the API key is masked. |
+| `/ai-player config models` | Fetch and list models from the configured server. |
+| `/ai-player config set <key> <value>` | Change a supported LLM setting (see below). |
 
-**Examples:**
-```
-/ai-player setbehavior jump_in_circles
-/ai-player setbehavior wander
-/ai-player setbehavior idle
-```
+### Spawn details
 
-## setradius
+The name is used to look up a Minecraft profile and skin. If it does not resolve,
+the command uses the executing player's skin when available, otherwise an
+unresolved name-based profile.
 
-```
-/ai-player setradius <radius>
-```
+Supported `grow` values are `true`, `yes`, `on`, `1`, `false`, `no`, `off`, and
+`0`. To specify `grow`, include a personality first. For example:
 
-Sets the circle radius (in blocks) for `jump_in_circles`. Range: 1–64. Default: 5.
-
-```
-/ai-player setradius 10
-```
-
-## setjump
-
-```
-/ai-player setjump <true|false>
-```
-
-Toggles jumping while the NPC is in `jump_in_circles` mode. Accepts `true`/`yes`/`1` or anything else for false.
-
-```
-/ai-player setjump true
-```
-
-## skin
-
-```
-/ai-player skin <name>
+```text
+/ai-player spawn Alex
+/ai-player spawn Alex true_neutral false
 ```
 
-Changes the skin of the NPC you are looking at to `<name>`'s skin (resolved via Mojang's profile
-service; falls back to an unresolved name-based profile).
+Personality names are suggested in chat completion. The default is
+`true_neutral`; growth defaults to enabled.
 
-```
-/ai-player skin Dream
-```
+### LLM config command
 
-## feed
+`config set` supports these keys (aliases in parentheses):
 
-```
-/ai-player feed
-```
+| Key | Description |
+|---|---|
+| `baseurl` (`base_url`, `url`) | OpenAI-compatible server base URL. |
+| `apikey` (`api_key`, `key`) | API key, if required by the server. |
+| `model` | Model identifier. |
+| `sleepthreshold` (`sleep_threshold`, `threshold`) | Context-usage threshold percentage (1-100) for the sleep/compaction cycle. |
+| `maxtokens` (`max_tokens`) | Maximum generated tokens per model response. |
+| `debugticks` (`debug_ticks`, `debug`) | Enable or disable AI-cycle debug messages. |
 
-Feeds the NPC you are looking at, restoring its hunger to full (20).
+Example:
 
-## inventory
-
-```
-/ai-player inventory
-```
-
-Opens the NPC you are looking at's inventory (36 slots, survival-style) as a container UI.
-
-> Note: the inventory UI is currently read-only for persistence — items you move in/out are not
-> written back to the NPC's saved inventory yet. This is a known limitation being addressed.
-
-## remove
-
-```
-/ai-player remove
+```text
+/ai-player config set baseurl http://localhost:8080/v1/
+/ai-player config set model qwen2.5
+/ai-player config models
 ```
 
-Removes the NPC you are looking at (deletes it from the world and clears its state).
+Additional settings, including request timeout, parallel LLM scheduling,
+context-window handling, speech bubbles, gameplay defaults, and group huddling,
+are available through the in-game configuration screens/config files. See the
+repository README for the configuration file locations.
 
-## list
+## Autonomy tools and shared systems
 
+Autonomous NPCs can use registered tools; these are model actions, not separate
+slash commands. They include:
+
+- **Perception and memory:** `perceive`, `look_around`, `look_aim`,
+  `cave_explore` (hazard/light scan only), `explored_lattice`, `save_memory`,
+  `recall_memory`, and `world_knowledge`.
+- **Movement and survival:** `move`, `jump`, `eat`, `sleep`, `interact`, and
+  other supported item/entity interactions.
+- **Gathering and making:** `find_resource`, `gather`, `mine_block`,
+  `place_block`, `craft`, `craft_table`, `smelt`, farming, and repair tools.
+- **Plans and cooperation:** `set_goal`, `set_plan`, `get_plan`,
+  `advance_plan`, `cancel_plan`, `group_project`, and `region`.
+- **Social and encounters:** `say`, `emote`, `give_drop`, `trade`, `animal`,
+  `fish`, and `attack`.
+
+The tool list and its argument schemas are defined in `NpcToolRegistry`. The
+`explored_lattice` tool queries cells the NPCs have actually observed; it does
+not reveal unscanned terrain. `cave_explore` does not find routes or exits.
+
+## Spectator HUD and lattice
+
+The spectator HUD shows the latest task/context, state, actions, perception,
+and remembered lattice view. Arrow keys switch the right-hand panel between
+the latest perception, timestamped actions, the live walk grid, and the cached
+explored-lattice coordinates.
+
+The live walk grid uses a dynamic symbol palette and represents the nearest
+visible walkable surface for each X/Z cell within 11 blocks vertically. It is
+not a full 3D voxel display. The lattice page shows remembered coordinates from
+confirmed scans; the sparse cache is runtime-only, shared between NPCs while
+they are in the same chunk, trimmed beyond eight chunks, and capped at 32,768
+cells per NPC.
+
+## Survival and persistence
+
+- Hunger drains over time. Well-fed NPCs regenerate health; starvation can
+  cause damage. NPCs can auto-eat their configured food item.
+- NPCs can die. In non-hardcore worlds they respawn at their saved spawn point
+  or the world spawn; hardcore death is permanent.
+- Each NPC has an independent 36-slot inventory. Nearby dropped items can be
+  picked up when there is room.
+- NPC state, sessions, memories, plans, blueprints, regions, group projects,
+  and shared world knowledge are saved under the world's `AI-player` data
+  directory. The short-term spatial lattice is runtime-only.
+- NPCs use a 10-chunk chunk-loading radius; they do not load the entire world.
+
+## Example session
+
+```text
+/ai-player spawn Steve
+/ai-player setbehavior Steve jump_in_circles
+/ai-player setjump Steve true
+/ai-player setradius Steve 8
+/ai-player feed Steve
+/ai-player inventory Steve
+/ai-player enable-autonomy Steve
+/ai-player spectate Steve
+/ai-player remove Steve
 ```
-/ai-player list
-```
-
-Reports the number of currently active (tracked) NPCs.
-
-## spectate
-
-```
-/ai-player spectate <npc>
-/ai-player spectate stop
-```
-
-Follow a named AI Player or its UUID with the camera. The left panel shows the latest turn task,
-goals, and state. Use the arrow keys to switch the right panel between latest perception and
-timestamped actions, the live color-coded 11x11 walk grid, and the cached explored-lattice coordinates.
-Live state/perception snapshots refresh only
-when changed, at most every five seconds; action events appear as they happen. It reports observable
-activity, not private model reasoning. The grid labels common local block materials with a dynamic
-symbol palette (up to 32 active) and shows each symbol's block name and tags. Its X/Z cells report
-the nearest visible walkable surface within 11 blocks above or below the NPC, not every block in a
-full 3D volume. The explored-lattice page shows cached exact coordinates from confirmed 11x11 scans;
-it is runtime-only, shared only by NPCs in the same chunk, and trimmed beyond an eight-chunk radius.
-This command requires permission to use cheats.
-
-Use `/ai-player spectate stop` to return to the position and dimension you were in before spectating.
-
----
-
-## Typical Session
-
-```
-/ai-player spawn Steve          # spawn an NPC with Steve's skin
-/ai-player setbehavior jump_in_circles
-/ai-player setjump true
-/ai-player setradius 8
-# ...watch it hop in circles...
-/ai-player feed                 # feed it when hungry
-/ai-player inventory            # open its inventory
-/ai-player remove               # clean up
-```
-
-## Player-like Survival Mechanics
-
-The NPC behaves like a player in several ways:
-
-- **Hunger:** drains slowly over time. When well-fed (hunger >= 18) it regenerates health; when
-  empty it takes starvation damage. Use `/ai-player feed` to restore hunger.
-- **Death & respawn:** the NPC can die like a player. In **non-hardcore** worlds it respawns at its
-  spawn point (the location where it was spawned, or the world spawn), carrying over its inventory
-  and hunger. In **hardcore** worlds, once it dies it is gone for good.
-- **Inventory:** each NPC has its own 36-slot inventory that persists with the entity (stored in the
-  entity's `CUSTOM_DATA`, which Minecraft saves/loads automatically).
-- **Readable data folder:** each NPC's state is also mirrored to a readable JSON file at
-  `<world>/AI-player/<uuid>/data.json` (hunger, spawn point, inventory). The entity's `CUSTOM_DATA`
-  remains the source of truth; the JSON folder is for browsing/editing.
-- **Item pickup:** the NPC automatically picks up nearby dropped items into its inventory (within
-  about 1 block), merging stacks and filling empty slots. Items that don't fit stay on the ground.
-- **Chunk loading:** each NPC force-loads a radius of 10 chunks around itself so it stays active.
-
-## Notes & Limitations
-
-- **Behavior does not persist** across world reloads. The NPC entity (and its skin, hunger,
-  inventory, and spawn point) is saved, but the behavior state (jump in circles, etc.) lives in
-  memory and resets. Re-apply `setbehavior` after reloading.
-- **Inventory UI is read-only for now** — items moved in/out of the `/ai-player inventory` UI are
-  not yet written back to the NPC's saved inventory.
-- Skin lookup requires an internet connection and works for real (non-pirated) player names.
-- Commands that target "the NPC you are looking at" require your crosshair to be on the NPC.

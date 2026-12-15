@@ -657,6 +657,7 @@ public final class NpcAgent {
         sb.append("- To build, you must first GATHER materials (mine wood, collect blocks). Do not expect items to appear out of nowhere.\n");
         sb.append("- Do not dig straight down or mine the block supporting your feet. Mine only for a specific nearby resource or active plan; ");
         sb.append("prefer surface activities, exploration, farming, forestry, crafting, building, fishing, and social interaction when appropriate.\n");
+        sb.append("- When an active goal requires leaving a cave/tunnel or reaching a higher visible walk surface, do not keep mining a level tunnel. Preserve the solid block that will support the raised step, mine the two blocks directly above that support for a two-block-high clearance, then jump onto the step. Use exact coordinates for both clearance blocks and re-perceive after each break; mine_block direction 'up' clears only one block above your feet. If no safe raised step or exit is visible, stop digging forward and look for another route or known open space.\n");
         sb.append("- When hungry, EAT food you already have (use the eat tool) instead of asking others for it.\n");
         sb.append("- Vary your actions based on your role, needs, and surroundings; do not make mining your default activity.\n");
         sb.append("- Prefer a purposeful concrete action over idle 'hello' messages.\n");

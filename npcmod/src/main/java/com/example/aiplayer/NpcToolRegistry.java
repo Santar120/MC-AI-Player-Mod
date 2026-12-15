@@ -1065,7 +1065,10 @@ public final class NpcToolRegistry {
         public String description() {
             return "Mine one visible block and collect its drops. Face the block and walk to a safe nearby "
                 + "position first if it is more than one block horizontally away. You can target the block "
-                + "in front, left, right, above, below, or give its coordinates.";
+                + "in front, left, right, above, below, or give its coordinates. To climb a one-block step, "
+                + "keep the raised support block intact, clear the two blocks above it for headroom, then jump "
+                + "onto it. The up direction mines only the single block directly above your feet; use coordinates "
+                + "for the second clearance block.";
         }
 
         @Override
@@ -3380,7 +3383,9 @@ public final class NpcToolRegistry {
         public String description() {
             return "Explore a cave or the ground below you safely: scans ahead and down for hazards "
                 + "(lava, big drops) and dark spots, places torches for light (if you have them), and "
-                + "reports what it finds. Use this before descending into a cave or mining down.";
+                + "reports what it finds. This is only a hazard and light scan; it does not check whether "
+                + "blocks are passable or find a route or exit. Use perceive to assess a route before moving. "
+                + "Call this before descending into a cave or mining down.";
         }
 
         @Override
@@ -3453,8 +3458,9 @@ public final class NpcToolRegistry {
                 report.append(" WARNING: there's a big drop ahead — you might fall.");
             }
             if (!foundLava && !foundBigDrop) {
-                report.append(" The path ahead looks safe to explore.");
+                report.append(" No lava or large drop was detected in this scan.");
             }
+            report.append(" This scan does not check block passability or locate an exit.");
             if (knowledgeChanged) {
                 WorldKnowledge.save(server, knowledge);
             }

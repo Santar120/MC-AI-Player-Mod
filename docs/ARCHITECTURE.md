@@ -1,145 +1,119 @@
 # Architecture
 
-## Overview
+This document describes the current implementation of the AI Player mod. See
+[COMMANDS.md](COMMANDS.md) for player-facing commands and configuration.
 
-The mod spawns **player-skinned NPCs** and drives their movement each server tick. It is designed
-as a foundation for a future LLM-controlled "AI Player", so the behavior layer is intentionally
-decoupled from the entity/spawn layer.
+## Runtime components
 
-## Why Vanilla Mannequin (not a custom EntityType)
+- `AIPlayerMod` registers the mod, Forge configuration, client screens, networking,
+  and server lifecycle hooks.
+- `NpcManager` owns server-side NPC state and ticks. It coordinates survival
+  (including hunger and auto-eating), autonomous behavior, navigation, chunk
+  loading, and NPC creation/removal.
+- `NpcAgent` manages an NPC's model conversation and tool loop. Model requests
+  run asynchronously; world-changing tool actions are applied on the server
+  thread. The agent has bounded per-response tool execution and a repeated-action
+  guard.
+- `NpcToolRegistry` defines the tools exposed to the model: perception and
+  memory, movement, survival, resource gathering, crafting, building, social
+  interactions, plans, shared projects, and world knowledge.
+- `NpcData` and `NpcFileStorage` handle NPC profile and persistent data;
+  `NpcSession`, `NpcMemory`, `NpcPlan`, `NpcBlueprint`, `GroupProject`,
+  `Region`, and `WorldKnowledge` manage their corresponding records.
 
-The first design attempt registered a custom `EntityType<PlayerNpcEntity>` extending the vanilla
-`Mannequin`. This ran into two hard problems in Minecraft 26.4:
+The Forge client configuration screen edits gameplay and agent settings. LLM
+connection and conversation settings are loaded by `NpcConfig` and can also be
+managed through supported configuration commands and the config file. See the
+command reference for which settings each interface supports.
 
-1. **Constructor generics.** `Mannequin`'s public constructor takes `EntityType<Mannequin>`
-   (invariant), so a subclass with its own `EntityType<PlayerNpcEntity>` cannot call it without an
-   unchecked cast. The vanilla pattern (`Chicken`, etc.) uses `EntityType<? extends Subclass>`,
-   but `Mannequin` does not follow that pattern.
+## Autonomy and tools
 
-2. **Rendering dispatch.** `EntityRenderDispatcher.getRenderer()` decides the renderer via
-   `instanceof` pattern matching:
-   ```java
-   case AbstractClientPlayer player -> ... playerRenderers ...
-   case ClientMannequin mannequin  -> ... mannequinRenderers ...
-   default -> renderers.get(entity.getType());
-   ```
-   A custom `EntityType` that is not a `ClientMannequin` falls through to the generic renderer map,
-   which has no player-model renderer registered for it. Making a custom entity render with the
-   player model would require registering a custom `EntityRenderer` and implementing
-   `ClientAvatarEntity` — significant extra complexity.
+Autonomy can be enabled or disabled for each NPC. When enabled, the agent sends
+the current situation and relevant remembered context to the configured model,
+then executes the model's tool calls. Tool results are returned to the model
+for subsequent decisions. The agent loop is bounded; it is not an unlimited
+sequence of actions in one server tick.
 
-**Decision:** Use the vanilla `Mannequin` entity directly. It already:
-- Renders with the full player model (client auto-creates `ClientMannequin`)
-- Supports a synced skin profile (`DataComponents.PROFILE`)
-- Saves/loads position, skin, pose, and custom name to the world
+The tool registry includes:
 
-Behavior is layered on top via an in-memory state map + tick event, which keeps the mod simple and
-avoids fighting the rendering pipeline.
+- **Perception:** a local 11-by-11 X/Z view. Each cell reports the nearest
+  visible walkable surface within 11 blocks above or below the NPC. It is a
+  surface-oriented navigation view, not a complete 3D voxel dump.
+- **Movement and survival:** point-to-point movement, jumping, eating, sleeping,
+  and interactions with the world.
+- **Work:** mining, gathering, placing, crafting, smelting, farming, repairing,
+  and related resource actions.
+- **Memory and planning:** per-NPC semantic memory, goals, multi-step plans,
+  and plan progression.
+- **Cooperation and world context:** group projects, named regions, shared
+  world knowledge, and the `explored_lattice` query.
+- **Social actions:** speech, emotes, trading, and other supported entity
+  interactions.
 
-## Components
+Tool actions are validated and executed by the mod; the language model does not
+directly modify Minecraft state.
 
-### `AIPlayerMod` (entry point)
-- Registers the tick listener and the command tree in its constructor via `FMLJavaModLoadingContext`.
+## Perception and spatial memory
 
-### `NpcManager`
-- Holds `STATES: Map<UUID, NpcState>` — per-NPC behavior state.
-- `NpcState` fields: `behavior`, `radius`, `jumping`, `anchor` (Vec3), `tick` (counter).
-- `spawnNpc(...)` — creates a `Mannequin`, sets profile/name/position, adds it to the level, and
-  registers state. Returns `null` if `addFreshEntity` fails.
-- `onServerTick(TickEvent.ServerTickEvent.Pre)` — iterates all loaded levels' entities; for each
-  `Mannequin` with tracked state, advances `tick` and runs the behavior.
-- Behaviors:
-  - `tickJumpInCircles` — moves along a circle around `anchor` using trig; faces direction of
-    travel; calls `jumpFromGround()` when `jumping` and on ground.
-  - `tickWander` — every 40 ticks, with 1/3 chance, picks a random yaw and moves.
+The local perception grid is refreshed from the NPC's current surroundings.
+Its vertical search range is 11 blocks upward and downward, while each X/Z cell
+still resolves to a nearby visible walkable surface. The grid's symbols are
+described in the returned legend.
 
-### `NpcCommand`
-- Registers the `/ai-player` command tree on `RegisterCommandsEvent`.
-- Uses 26.4's wrapper argument types (`StringArgument.word()`, `IntegerArgument.integer(...)`) —
-  **not** raw brigadier types (`StringArgumentType`), which crash the new `SerializableArgument`
-  command system.
-- Skin resolution: `server.services().profileResolver().fetchByName(name)` → resolved profile,
-  else executing player's profile, else `ResolvableProfile.createUnresolved(name)`.
+`cave_explore` is a hazard and lighting check, not a pathfinder: it detects lava,
+large drops, and dark spots, but does not check whether blocks are passable or
+find an exit. `mine_block` can target exact coordinates. For a one-block ascent,
+the NPC must preserve the raised support block, clear the two blocks above it
+for headroom, then jump onto it; the `up` direction only targets the single
+block directly above its feet.
 
-## Key 26.4 API Notes (verified against decompiled sources)
+`NpcSpatialMemory` is a sparse, short-term 3D lattice associated with each NPC.
+It stores cells confirmed by perception scans; it does not infer or fill
+unobserved terrain. NPCs can exchange remembered cells while they are in the
+same chunk. After they separate, their caches can diverge. The cache forgets
+observations outside its eight-chunk range, is capped at 32,768 cells per NPC,
+and is cleared when the server stops or the NPC is removed.
 
-- `Entity.setComponent(DataComponents.PROFILE, profile)` → calls `applyImplicitComponent`, which
-  `Mannequin` overrides to set the synced profile. This is the public way to set an NPC's skin.
-- `Entity.discard()` → `remove(DISCARDED)` → `setRemoved` → `levelCallback.onRemove` → frees the
-  UUID from `PersistentEntitySectionManager.knownUuids`.
-- Each `new Mannequin(...)` gets a fresh random UUID (`Mth.createInsecureUUID`).
-- `Level.getEntity(UUID)` returns the entity if loaded, else null.
-- `ServerLevel.getAllEntities()` iterates all entities in a level.
-- Forge event bus (7.x): use `SomeEvent.BUS.addListener(...)` or `@SubscribeEvent` from
-  `net.minecraftforge.eventbus.api.listener.SubscribeEvent`.
+`explored_lattice` queries this remembered cache. The spectator lattice page
+shows a local slice and nearby coordinates, not a complete volumetric rendering
+of all chunks in the retention range.
+
+Longer-lived `WorldKnowledge` is separate from the lattice. It is shared at the
+world level and saved under the world's `AI-player` data directory. It stores
+semantic locations such as resources, hazards, landmarks, and waypoints; it is
+not a continuous map of every block.
 
 ## Persistence
 
-Entities are stored in a **separate `entities/` region storage**, not the chunk (blocks) file.
-Vanilla removes a discarded entity from memory but does not re-write the entity region file until the
-next entity save. To make removals (and spawns) persist immediately, `NpcManager.forceSave(...)` calls
-`ServerLevel.save(null, true, false)` with `flush=true`, which triggers `entityManager.saveAll()` and
-flushes the entity region files to disk. See [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) for the full
-explanation.
+Persistent NPC and world records are stored in the save's `AI-player` data
+directory, organized by NPC where applicable. These records include NPC data,
+conversation sessions, semantic memories, plans, blueprints, regions, group
+projects, and shared world knowledge. NPC entities are also saved by Minecraft.
 
-## Chunk Loading
+The spatial lattice is deliberately runtime-only. It is not restored after a
+server restart, and observations are not retained after the associated NPC is
+removed.
 
-Each spawned NPC force-loads a radius of **10 chunks** around its position using a `FORCED` ticket
-(`TicketType.FORCED`). This keeps the NPC's chunks loaded and the NPC ticking even when no player is
-nearby. The ticket is added on spawn and removed on `/ai-player remove`. The radius is controlled by
-`NpcManager.CHUNK_LOADER_RADIUS`.
+LLM connection and agent settings are stored in `config/aiplayer/config.json`.
+Forge gameplay settings are stored in `config/aiplayer-settings.toml`. API
+credentials should be kept private and should not be committed to source
+control.
 
-## Player-like Survival Mechanics
+## Client and spectator view
 
-The NPC behaves like a player, driven by `NpcManager.tickSurvival(...)` on each server tick:
+Server state and tool execution remain authoritative. Networking synchronizes
+NPC updates, speech, and spectator data with clients. Spectating provides a
+live view of an NPC; its pages include status/inventory and a remembered
+lattice slice with nearby coordinates. The spectator display is a view of
+available data, not an independent world scanner.
 
-- **Hunger** drains over time; regenerates health when well-fed; deals starvation damage when empty.
-- **Death & respawn:** on death in non-hardcore worlds, the dead entity is discarded and a fresh NPC
-  is spawned at its spawn point (or the world spawn), carrying over hunger and inventory. In
-  hardcore worlds the NPC is not respawned.
-- **Inventory & hunger & spawn point** are persisted in the entity's `CUSTOM_DATA` component
-  (`DataComponents.CUSTOM_DATA`), which Minecraft saves/loads automatically with the entity. See
-  `NpcData` for the read/write helpers. Items are serialized with `ItemStack.CODEC` into a `ListTag`.
-- **Readable JSON mirror:** `NpcFileStorage` additionally writes each NPC's state to a dedicated,
-  human-readable folder inside the world save: `AI-player/<uuid>/data.json` (hunger, spawn point,
-  and inventory items as `{id, count, slot}` entries). This is a *mirror* for browsing/editing —
-  the `CUSTOM_DATA` on the entity remains the source of truth that the game loads. The JSON is
-  written on spawn, on item pickup, on feeding, periodically while ticking, and on respawn; it is
-  deleted when the NPC is removed.
-- **Item pickup:** `NpcManager.pickUpNearbyItems(...)` runs every 10 ticks and pulls nearby
-  `ItemEntity` drops (within ~1 block) into the NPC's inventory via `NpcData.addItem(...)`, which
-  merges stacks and fills empty slots. Vanilla item pickup only works for `Player` entities
-  (`ItemEntity.playerTouch`), so this is implemented manually for the Mannequin-based NPC.
+## Operational limits
 
-> Why vanilla Mannequin (not a subclass): a custom `EntityType` subclass does not automatically get
-> player-model rendering (the render dispatcher matches `ClientMannequin` by `instanceof`), and the
-> `dead` flag on `LivingEntity` cannot be reset from outside the class. Using the vanilla Mannequin
-> keeps rendering working out of the box; respawn is implemented by discarding the dead entity and
-> spawning a fresh one rather than reviving it in place.
-
-The NPC **behavior state** (behavior type, radius, jumping) is still **not** persisted — it lives in
-the in-memory `STATES` map. On world reload, the mannequin and its skin survive, but behavior
-resets to idle. Persisting behavior would require a custom `DataComponent`, a Forge capability with
-NBT serialization, or a `SavedData` file — deferred for now.
-
-## Known Limitations
-
-1. **Behavior state is not persisted.** It lives in `STATES` (in-memory). On world reload, the
-   mannequin entity and its skin survive, but behavior resets. Fixing this requires either a custom
-   `DataComponent`, a Forge capability with NBT serialization, or a `SavedData` file — all deferred.
-
-2. **No spawn item/egg.** NPCs can only be created via command currently.
-
-3. **Single behavior at a time.** The state machine supports one behavior per NPC.
-
-## Future: LLM Integration Path
-
-The behavior layer (`NpcManager` tick methods) is the natural seam for LLM control:
-- An external LLM service could issue high-level intents (e.g. "walk to player", "dance", "mine
-  this block").
-- These would map to behavior states or a new command-driven action queue.
-- The `NpcState` struct could be extended with a goal/queue field.
-- Networking (server → LLM service and back) would be the main new component.
-
-This is intentionally **not implemented yet** — the current focus is the NPC foundation and
-debugging.
+- NPC autonomy requires a reachable, correctly configured model endpoint.
+- The perception grid is local and surface-oriented; the lattice only preserves
+  cells actually seen by scans.
+- Lattice retention and capacity are bounded, and the cache is runtime-only.
+- Persistent semantic knowledge is distinct from observed block geometry and
+  may require in-world revalidation before acting on an old location.
+- NPC chunk loading uses a 10-chunk radius around each NPC; it is not an
+  unlimited world-loading mechanism.
