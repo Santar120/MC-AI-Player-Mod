@@ -1321,6 +1321,7 @@ public final class NpcToolRegistry {
                 return obstruction;
             }
 
+            faceBlock(target);
             final boolean placed = level.setBlock(target, placementState, 3, 512);
             if (!placed) {
                 return "Failed to place the block at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
@@ -3505,6 +3506,7 @@ public final class NpcToolRegistry {
                 return false; // No torches available.
             }
             // Place first so a failed placement doesn't consume the torch.
+            faceBlock(pos);
             if (!level.setBlock(pos, net.minecraft.world.level.block.Blocks.TORCH.defaultBlockState(), 3)) {
                 return false;
             }
@@ -3785,6 +3787,7 @@ public final class NpcToolRegistry {
                     }
                     NpcManager.equipActionItem(npc,
                         stack -> NpcManager.itemPathEndsWith(stack, "_hoe"));
+                    faceBlock(pos);
                     npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
                         net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
                     if (level.setBlock(pos, net.minecraft.world.level.block.Blocks.FARMLAND.defaultBlockState(), 3)) {
@@ -3896,6 +3899,7 @@ public final class NpcToolRegistry {
                         if (protectedMessage != null) {
                             return protectedMessage;
                         }
+                        faceBlock(cropPos);
                         if (level.setBlock(cropPos, crop.defaultBlockState(), 3)) {
                             stack.shrink(1);
                             NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
@@ -4051,6 +4055,7 @@ public final class NpcToolRegistry {
                         if (protectedMessage != null) {
                             return protectedMessage;
                         }
+                        faceBlock(pos);
                         if (level.setBlock(pos, blockItem.getBlock().defaultBlockState(), 3)) {
                             stack.shrink(1);
                             NpcData.setItem(npc, slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack);
@@ -4510,6 +4515,7 @@ public final class NpcToolRegistry {
                 }
 
                 // Place it.
+                faceBlock(pos);
                 if (level.setBlock(pos, block.defaultBlockState(), 3, 512)) {
                     final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, foundSlot);
                     stack.shrink(1);
@@ -5133,6 +5139,7 @@ public final class NpcToolRegistry {
                         skippedUnsafeBlocks++;
                         continue;
                     }
+                    faceBlock(pos);
                     if (level.setBlock(pos, expectedState, 3)) {
                         consumeMaterial(expectedBlock);
                         repaired++;
