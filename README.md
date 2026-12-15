@@ -9,9 +9,13 @@ Think of it as an AI companion that actually lives in your world: it remembers w
 follows multi-step plans, recovers from setbacks, and its speech shows up in **overhead speech
 bubbles** (like a villager) instead of spamming chat.
 
-> **Status:** actively developed, tested on Minecraft 26.4 / Forge 67.0.4 / Java 25.
-> The mod is a foundation you can extend — the LLM does the "thinking," and the mod gives it
-> hands (tools) and a memory.
+> **Maintenance status (December 2026):** The original maintainer is stepping away, so ongoing
+> support and pull-request review are not guaranteed. This repository is public and licensed under
+> GPL-3.0; anyone may fork, modify, and redistribute it under the license terms. The latest version
+> was tested on Minecraft 26.4 / Forge 67.0.4 / Java 25.
+>
+> The mod is a foundation the community can extend — the LLM does the "thinking," and the mod gives
+> it hands (tools) and a memory.
 
 ---
 
@@ -170,8 +174,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
 ## Contributing
 
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) — in short: fork,
-branch, make your change, and open a pull request. All merges are reviewed by the maintainer.
+Community contributions and forks are welcome. The original maintainer is no longer actively
+maintaining the project, so pull requests may not be reviewed or merged. Please read
+[CONTRIBUTING.md](CONTRIBUTING.md); anyone can continue development in their own fork under the
+GPL-3.0 license.
 
 ---
 

@@ -6,8 +6,8 @@ better prompts, documentation, and performance improvements.
 
 ## Ground rules
 
-- **All merges are reviewed by the maintainer.** Open a pull request and it will be looked at;
-  please don't expect changes to land without review.
+- **Maintenance is community-led.** The original maintainer is stepping away. Pull requests may
+  not be reviewed or merged; forks are welcome for continued development.
 - **Keep it open.** This project is GPL-3.0. By contributing, you agree that your contributions
   will be licensed under the same terms.
 - **Be kind.** Follow common sense courtesy in issues and PRs.
@@ -50,7 +50,9 @@ better prompts, documentation, and performance improvements.
    badly. Play a world and confirm it works (and doesn't break fairness or cause loops).
 4. Commit with a clear message. If you used an AI assistant to help, that's fine — just make sure
    you understand and have tested what you're submitting.
-5. Push and open a **pull request** against `main`.
+5. Push your branch. You may open a **pull request** against `main` to share the change, but there
+   is no guarantee it will be reviewed or merged. If the project is inactive, continue development
+   in your fork.
 
 ## Pull request checklist
 
