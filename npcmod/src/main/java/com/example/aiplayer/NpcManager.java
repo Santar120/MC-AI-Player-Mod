@@ -212,6 +212,9 @@ public final class NpcManager {
         ENTITY_TYPES.register(context.getModBusGroup());
 
         TickEvent.ServerTickEvent.Pre.BUS.addListener(NpcManager::onServerTick);
+        // Provide the NpcMob attribute supplier so the LivingEntity constructor can read max health.
+        net.minecraftforge.event.entity.EntityAttributeCreationEvent.BUS.addListener(
+            event -> event.put(NPC_MOB_TYPE.get(), NpcMob.createAttributes().build()));
         net.minecraftforge.event.entity.living.LivingDeathEvent.BUS.addListener(NpcManager::onLivingDeath);
         net.minecraftforge.event.entity.living.LivingHurtEvent.BUS.addListener(NpcManager::onLivingHurt);
         net.minecraftforge.event.ServerChatEvent.BUS.addListener(NpcManager::onServerChat);

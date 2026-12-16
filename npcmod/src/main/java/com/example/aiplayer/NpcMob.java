@@ -21,7 +21,7 @@ import net.minecraft.world.level.Level;
  * Minecraft's built-in navigation systems instead of hand-rolled code.
  */
 public class NpcMob extends Mob {
-    
+
     // The UUID of the linked Mannequin (the "face" that the player sees)
     private java.util.UUID linkedMannequinUuid;
     
