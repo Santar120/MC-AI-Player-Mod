@@ -6,7 +6,6 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.control.JumpControl;
 import net.minecraft.world.entity.ai.control.MoveControl;
-import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.level.Level;
 
@@ -73,9 +72,11 @@ public class NpcMob extends Mob {
     
     @Override
     protected PathNavigation createNavigation(final Level level) {
-        // Use GroundPathNavigation for land-based pathfinding
-        // This gives us A* pathfinding, obstacle avoidance, jump detection, etc.
-        return new GroundPathNavigation(this, level);
+        // AmphibiousPathNavigation handles BOTH land and water pathfinding, so the NPC can swim out
+        // of water on its own instead of getting stuck when GroundPathNavigation (land-only) cannot
+        // find a route through/ out of water. It still does A* pathfinding, obstacle avoidance, and
+        // jump detection on land.
+        return new net.minecraft.world.entity.ai.navigation.AmphibiousPathNavigation(this, level);
     }
     
     @Override
