@@ -29,6 +29,9 @@ public final class NpcToolRegistry {
     private static final String GRID_MATERIAL_SYMBOLS = "abcdefghijklmnopqrstuvwxyz0123456789";
     private static final int GRID_MATERIAL_LIMIT = 32;
     private static final int GRID_VERTICAL_SCAN_RANGE = 11;
+    // Radius of the remembered-lattice grid shown to the AI/spectator. 10 => a 21x21 view (odd so
+    // there is a single center cell). Larger than the 11x11 live walk grid for a wider overview.
+    private static final int LATTICE_GRID_RADIUS = 10;
 
     private record WalkGridCell(String fixedSymbol,
                                 net.minecraft.world.level.block.state.BlockState material,
@@ -806,12 +809,12 @@ public final class NpcToolRegistry {
                                              final net.minecraft.core.BlockPos feet) {
             final String dimension = npc.level().dimension().identifier().toString();
             final java.util.List<NpcSpatialMemory.LocatedCell> localCells =
-                NpcSpatialMemory.nearby(npc.getUUID(), dimension, feet, 16, 4096);
+                NpcSpatialMemory.nearby(npc.getUUID(), dimension, feet, LATTICE_GRID_RADIUS + 6, 4096);
             final java.util.Map<String, NpcSpatialMemory.LocatedCell> nearestByColumn = new java.util.HashMap<>();
             for (final NpcSpatialMemory.LocatedCell cell : localCells) {
                 final int dx = cell.pos().getX() - feet.getX();
                 final int dz = cell.pos().getZ() - feet.getZ();
-                if (Math.abs(dx) > 5 || Math.abs(dz) > 5) {
+                if (Math.abs(dx) > LATTICE_GRID_RADIUS || Math.abs(dz) > LATTICE_GRID_RADIUS) {
                     continue;
                 }
                 final int relativeHeight = cell.cell().kind() == NpcSpatialMemory.CellKind.SURFACE
@@ -835,18 +838,19 @@ public final class NpcToolRegistry {
             output.append("Remembered 3D lattice: ")
                 .append(NpcSpatialMemory.cellCount(npc.getUUID(), dimension))
                 .append(" observed cells in this NPC's rolling eight-chunk cache; only confirmed cells from ")
-                .append("11x11 walk-grid scans are stored. Shared maps merge only while AI Players occupy ")
+            .append("walk-grid scans are stored. Shared maps merge only while AI Players occupy ")
                 .append("the same chunk. This is cached geometry, not current visibility.\n")
-                .append("Remembered lattice grid (11x11 X/Z; nearest cached cell within Y +/-")
+            .append("Remembered lattice grid (").append(LATTICE_GRID_RADIUS * 2 + 1).append("x")
+            .append(LATTICE_GRID_RADIUS * 2 + 1).append(" X/Z; nearest cached cell within Y +/-")
                 .append(GRID_VERTICAL_SCAN_RANGE).append("; ? means never observed):\n")
                 .append("      ");
-            for (int dx = -5; dx <= 5; dx++) {
+            for (int dx = -LATTICE_GRID_RADIUS; dx <= LATTICE_GRID_RADIUS; dx++) {
                 output.append(String.format("%-4s", "x" + (dx > 0 ? "+" : "") + dx));
             }
             output.append('\n');
-            for (int dz = -5; dz <= 5; dz++) {
+            for (int dz = -LATTICE_GRID_RADIUS; dz <= LATTICE_GRID_RADIUS; dz++) {
                 output.append("z").append(String.format("%+d", dz)).append(" ");
-                for (int dx = -5; dx <= 5; dx++) {
+            for (int dx = -LATTICE_GRID_RADIUS; dx <= LATTICE_GRID_RADIUS; dx++) {
                     if (dx == 0 && dz == 0) {
                         output.append(String.format("%-4s", "@"));
                         continue;

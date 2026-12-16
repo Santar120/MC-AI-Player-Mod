@@ -113,12 +113,12 @@ public class NpcMob extends Mob {
             || level().getFluidState(feetPos).is(net.minecraft.tags.FluidTags.WATER)
             || level().getFluidState(feetPos.above()).is(net.minecraft.tags.FluidTags.WATER);
         if (inWater) {
+            // Top up air so the NPC never drowns while in water. We deliberately do NOT add upward
+            // buoyancy here: it fights the pathfinding/swim movement and makes the NPC bob in place
+            // instead of swimming out. With air topped up, drowning is not a risk, so buoyancy is
+            // unnecessary and only causes conflicting movement.
             if (getAirSupply() < getMaxAirSupply()) {
                 setAirSupply(getMaxAirSupply());
-            }
-            // Keep the NPC's head above water by applying upward buoyancy
-            if (isUnderWater()) {
-                setDeltaMovement(getDeltaMovement().add(0, 0.1, 0));
             }
         }
         
