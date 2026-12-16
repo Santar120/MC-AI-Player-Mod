@@ -201,6 +201,9 @@ public class NpcMob extends Mob {
         
         // Sync air supply (for swimming/drowning)
         mannequin.setAirSupply(this.getAirSupply());
+        
+        // Sync health (so damage is reflected on the visible Mannequin)
+        mannequin.setHealth(this.getHealth());
     }
     
     /**
