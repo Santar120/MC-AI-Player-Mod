@@ -1874,8 +1874,9 @@ public final class NpcToolRegistry {
                     + npc.blockPosition().toShortString() + ".";
             }
 
-            // Point-to-point travel: walk to an absolute destination (anywhere within ~8 chunks). The
-            // NPC walks there smoothly across turns; the tick budget scales with the distance.
+            // Point-to-point travel: walk to an absolute destination (anywhere within ~8 chunks).
+            // Uses NpcMob's built-in pathfinding when available; falls back to the legacy
+            // hand-rolled route system if the brain entity is not present.
             if (hasDestination) {
                 final net.minecraft.core.BlockPos dest = new net.minecraft.core.BlockPos(
                     arguments.get("to_x").getAsInt(), arguments.get("to_y").getAsInt(), arguments.get("to_z").getAsInt());
@@ -1887,6 +1888,30 @@ public final class NpcToolRegistry {
                     return "That destination (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
                         + ") is too far away (over 8 chunks). Pick something closer.";
                 }
+
+                // Try the new dual-entity navigation first.
+                final NpcMob brain = findNpcMobForNpc();
+                if (brain != null) {
+                    // Stop any existing path before starting a new one.
+                    brain.getNavigation().stop();
+                    final boolean pathStarted = brain.getNavigation().moveTo(
+                        dest.getX() + 0.5, dest.getY() + 0.5, dest.getZ() + 0.5, 1.0);
+                    if (pathStarted) {
+                        // Face the destination.
+                        final float yaw = (float) (Math.toDegrees(
+                            Math.atan2(-(dest.getX() - npc.getX()), -(dest.getZ() - npc.getZ()))));
+                        npc.setYRot(yaw);
+                        npc.setYBodyRot(yaw);
+                        npc.setYHeadRot(yaw);
+                        return "Started walking toward (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
+                            + ") from " + npc.blockPosition().toShortString()
+                            + " using built-in pathfinding. This is not arrival; check perceive "
+                            + "before giving another move.";
+                    }
+                    // Pathfinding failed — fall through to the legacy system below.
+                }
+
+                // Legacy fallback: hand-rolled route system.
                 final net.minecraft.world.phys.Vec3 target = net.minecraft.world.phys.Vec3.atCenterOf(dest);
                 final boolean crossesWater = !throughWater && NpcManager.pathCrossesWater(npc, target);
                 final boolean blockedByTerrain = NpcManager.pathCrossesBlockCollision(npc, target);
@@ -4546,6 +4571,32 @@ public final class NpcToolRegistry {
         return result;
     }
 
+    /**
+     * Finds the NpcMob "brain" entity linked to this NPC's Mannequin, or null if not found.
+     * Used by tools that need to access the dual-entity navigation system.
+     */
+    private NpcMob findNpcMobForNpc() {
+        if (server == null) {
+            return null;
+        }
+        final net.minecraft.world.entity.EntityType<NpcMob> npcMobType =
+            (net.minecraft.world.entity.EntityType<NpcMob>) net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE
+                .getValue(net.minecraft.resources.Identifier.tryParse("aiplayer:npc_mob"));
+        if (npcMobType == null) {
+            return null;
+        }
+        for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
+            for (final net.minecraft.world.entity.Entity entity : level.getAllEntities()) {
+                if (entity instanceof NpcMob mob
+                        && mob.getLinkedMannequinUuid() != null
+                        && mob.getLinkedMannequinUuid().equals(npc.getUUID())) {
+                    return mob;
+                }
+            }
+        }
+        return null;
+    }
+
     private String territoryBlockMessage(final net.minecraft.world.level.Level level,
                                          final net.minecraft.core.BlockPos pos, final Region regions) {
         final String owner = NpcManager.getTerritoryOwner(level, pos, npc.getUUID(), regions);
@@ -6234,25 +6285,7 @@ public final class NpcToolRegistry {
         }
         
         private NpcMob findNpcMob() {
-            // Find the NpcMob linked to this Mannequin
-            final net.minecraft.world.entity.EntityType<NpcMob> npcMobType = 
-                (net.minecraft.world.entity.EntityType<NpcMob>) net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE
-                    .getValue(net.minecraft.resources.Identifier.tryParse("aiplayer:npc_mob"));
-            if (npcMobType == null) {
-                return null;
-            }
-            
-            // Search all levels for the NpcMob
-            for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
-                for (final net.minecraft.world.entity.Entity entity : level.getAllEntities()) {
-                    if (entity instanceof NpcMob mob) {
-                        if (mob.getLinkedMannequinUuid() != null && mob.getLinkedMannequinUuid().equals(npc.getUUID())) {
-                            return mob;
-                        }
-                    }
-                }
-            }
-            return null;
+            return findNpcMobForNpc();
         }
     }
 
