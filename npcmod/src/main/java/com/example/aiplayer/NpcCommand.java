@@ -60,70 +60,70 @@ public final class NpcCommand {
             .then(
                 Commands.literal("setbehavior")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("behavior", StringArgument.word()).executes(NpcCommand::setBehavior)))
             )
             .then(
                 Commands.literal("setfriend")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::setFriend)))
             )
             .then(
                 Commands.literal("setenemy")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::setEnemy)))
             )
             .then(
                 Commands.literal("follow")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("player", StringArgument.word()).executes(NpcCommand::follow)))
             )
             .then(
                 Commands.literal("setradius")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("radius", IntegerArgument.integer(1, 64)).executes(NpcCommand::setRadius)))
             )
             .then(
                 Commands.literal("setjump")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("jump", StringArgument.word()).executes(NpcCommand::setJump)))
             )
             .then(
                 Commands.literal("skin")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("name", StringArgument.word()).executes(NpcCommand::setSkin)))
             )
             .then(
                 Commands.literal("setfood")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
                         .then(Commands.argument("item", StringArgument.word()).executes(NpcCommand::setFood)))
             )
             .then(
                 Commands.literal("feed")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::feed))
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES).executes(NpcCommand::feed))
             )
             .then(
                 Commands.literal("inventory")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::openInventory))
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES).executes(NpcCommand::openInventory))
             )
             .then(
                 Commands.literal("enable-autonomy")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::enableAutonomy))
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES).executes(NpcCommand::enableAutonomy))
             )
             .then(
                 Commands.literal("disable-autonomy")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::disableAutonomy))
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES).executes(NpcCommand::disableAutonomy))
             )
             .then(
                 Commands.literal("config")
@@ -139,17 +139,18 @@ public final class NpcCommand {
             .then(
                 Commands.literal("remove")
                     .requires(CHEAT_CHECK)
-                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::remove))
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES).executes(NpcCommand::remove))
             )
             .then(
                 Commands.literal("spectate")
                     .requires(CHEAT_CHECK)
                     .then(Commands.literal("stop").executes(NpcCommand::stopSpectating))
-                    .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::spectate))
+                    .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES).executes(NpcCommand::spectate))
             )
             .then(            Commands.literal("debug")
                 .requires(CHEAT_CHECK)
-                .then(Commands.argument("target", StringArgument.word())
+                .then(Commands.argument("target", StringArgument.word()).suggests(SUGGEST_NPC_NAMES)
+                    .suggests(SUGGEST_NPC_NAMES)
                     .then(Commands.literal("state").executes(NpcCommand::debugState))
                     .then(Commands.literal("sync").executes(NpcCommand::debugSync))
                     .then(Commands.literal("pathfinding").executes(NpcCommand::debugPathfinding))
@@ -855,6 +856,24 @@ public final class NpcCommand {
 
     /** Suggests true/false for the grow argument. */
     private static final SuggestionProvider<CommandSourceStack> SUGGEST_GROW = suggestKeys(new String[] {"true", "false"});
+
+    /** Suggests the names of spawned NPCs for commands that take a target argument. */
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_NPC_NAMES =
+        (ctx, builder) -> {
+            final net.minecraft.server.MinecraftServer server = ctx.getSource().getServer();
+            for (final UUID uuid : NpcManager.trackedUuids()) {
+                for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
+                    final Entity entity = level.getEntity(uuid);
+                    if (entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin) {
+                        final String name = mannequin.getCustomName() != null
+                            ? mannequin.getCustomName().getString() : "(unnamed)";
+                        builder.suggest(name);
+                        break;
+                    }
+                }
+            }
+            return builder.buildFuture();
+        };
 
     /**
      * Builds a suggestion provider that suggests the given fixed set of options. Uses a
