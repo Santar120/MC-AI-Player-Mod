@@ -1934,7 +1934,9 @@ public final class NpcToolRegistry {
             final String walk = arguments.has("walk") ? arguments.get("walk").getAsString().toLowerCase() : "";
             final String turn = arguments.has("turn") ? arguments.get("turn").getAsString().toLowerCase() : "";
             final int steps = arguments.has("steps") ? Math.max(1, Math.min(8, arguments.get("steps").getAsInt())) : 1;
-            final boolean hasDestination = arguments.has("to_x") && arguments.has("to_y") && arguments.has("to_z");
+            // to_y is optional: if the NPC gives only to_x/to_z, walk at its current Y. This keeps
+            // coordinate moves working when the model omits the vertical coordinate.
+            final boolean hasDestination = arguments.has("to_x") && arguments.has("to_z");
             final boolean throughWater = arguments.has("through_water") && arguments.get("through_water").getAsBoolean();
             final boolean replaceTarget = arguments.has("replace_target") && arguments.get("replace_target").getAsBoolean();
 
@@ -1970,8 +1972,9 @@ public final class NpcToolRegistry {
             // Uses NpcMob's built-in pathfinding when available; falls back to the legacy
             // hand-rolled route system if the brain entity is not present.
             if (hasDestination) {
+                final int destY = arguments.has("to_y") ? arguments.get("to_y").getAsInt() : npc.blockPosition().getY();
                 final net.minecraft.core.BlockPos dest = new net.minecraft.core.BlockPos(
-                    arguments.get("to_x").getAsInt(), arguments.get("to_y").getAsInt(), arguments.get("to_z").getAsInt());
+                    arguments.get("to_x").getAsInt(), destY, arguments.get("to_z").getAsInt());
                 if (state.walkTarget != null && !replaceTarget) {
                     return movementInProgress(state);
                 }
@@ -2042,8 +2045,10 @@ public final class NpcToolRegistry {
             }
 
             // Walk in the requested direction relative to where the NPC now faces. The target is
-            // `steps` blocks away in that direction, so "walk forward 3" actually walks 3 blocks
-            // (not 1 block with 3 countdown ticks).
+            // `steps` blocks away in that direction, so "walk forward 3" actually walks 3 blocks.
+            // This now routes through the NpcMob's built-in pathfinding (the same system the
+            // coordinate destination uses). It previously set the legacy state.walkTarget, but that
+            // hand-rolled tick handler was disabled, so direction moves did nothing.
             if (!walk.isEmpty()) {
                 final net.minecraft.core.Direction facing = npc.getDirection();
                 final net.minecraft.core.Direction walkDir = switch (walk) {
@@ -2052,11 +2057,35 @@ public final class NpcToolRegistry {
                     case "right" -> facing.getCounterClockWise();
                     default -> facing; // forward
                 };
-                // Target = the NPC's position offset `steps` blocks in the walk direction.
                 final net.minecraft.core.BlockPos target = npc.blockPosition().relative(walkDir, steps);
                 if (state.walkTarget != null && !replaceTarget) {
                     return movementInProgress(state);
                 }
+
+                final NpcMob brain = findNpcMobForNpc();
+                if (brain != null) {
+                    brain.getNavigation().stop();
+                    final boolean pathStarted = brain.getNavigation().moveTo(
+                        target.getX() + 0.5, target.getY() + 0.5, target.getZ() + 0.5, 1.0);
+                    LOGGER.info("[AI move] direction walk={} steps={} brainPos={} target={} pathStarted={}",
+                        walk, steps, brain.blockPosition().toShortString(), target.toShortString(), pathStarted);
+                    if (pathStarted) {
+                        final float yaw = (float) (Math.toDegrees(
+                            Math.atan2(-(target.getX() - npc.getX()), -(target.getZ() - npc.getZ()))));
+                        npc.setYRot(yaw);
+                        npc.setYBodyRot(yaw);
+                        npc.setYHeadRot(yaw);
+                        return "Started walking " + walk + " " + steps + " toward ("
+                            + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                            + ") from " + npc.blockPosition().toShortString()
+                            + " using built-in pathfinding. This is not arrival; check perceive "
+                            + "before giving another move.";
+                    }
+                    return "Could not start a path for that " + walk + " move from "
+                        + npc.blockPosition().toShortString() + ". The target may be unreachable.";
+                }
+
+                // No brain entity: fall back to the legacy route system.
                 final net.minecraft.world.phys.Vec3 targetCenter = net.minecraft.world.phys.Vec3.atCenterOf(target);
                 final boolean crossesWater = !throughWater && NpcManager.pathCrossesWater(npc, targetCenter);
                 final boolean blockedByTerrain = NpcManager.pathCrossesBlockCollision(npc, targetCenter);
@@ -2067,11 +2096,6 @@ public final class NpcToolRegistry {
                     return "No safe supported route for that move: the direct path crosses water or a solid obstacle. "
                         + "Do not repeat the same move; inspect perceive and choose a reachable waypoint.";
                 }
-
-                // Set a smooth-walk target that the NPC's tick handler progresses over time, so the
-                // NPC visibly strides to the target instead of snapping. walkStepsRemaining is a
-                // tick-budget safety cap: enough ticks to cover `steps` blocks at the walking pace
-                // (0.25 blocks/tick), plus some slack in case the NPC bumps into terrain.
                 state.walkTarget = targetCenter;
                 state.walkWaterWaypoints.clear();
                 if (route != null) {
