@@ -207,6 +207,15 @@ public final class NpcManager {
         return NPC_MOB_TYPE.get();
     }
 
+    /** Returns the NpcMob entity type if it has been registered, otherwise null. */
+    public static EntityType<NpcMob> npcMobTypeOrNull() {
+        try {
+            return NPC_MOB_TYPE.get();
+        } catch (final IllegalStateException e) {
+            return null;
+        }
+    }
+
     public static void register(final FMLJavaModLoadingContext context) {
         // Defer entity-type registration to the mod event bus (RegisterEvent), when the registry is writable.
         ENTITY_TYPES.register(context.getModBusGroup());

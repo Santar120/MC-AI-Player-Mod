@@ -28,6 +28,9 @@ public final class AIPlayerMod {
             // Client-side: set up the overhead speech-bubble renderer for NPC speech.
             com.example.aiplayer.client.NpcSpeechBubbles.init();
             com.example.aiplayer.client.NpcSpectatorOverlay.init();
+            // Client-side: register a no-op renderer for the invisible NpcMob brain entity so the
+            // client's entity render dispatcher does not crash on a missing renderer.
+            com.example.aiplayer.client.NpcMobRenderer.init();
         }
 
         // Network channel for NPC speech (server -> client bubbles). Registered on both sides.
