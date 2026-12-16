@@ -81,6 +81,15 @@ public final class LlmClient {
             body.addProperty("max_tokens", maxTokens);
         }
 
+        // Disable chain-of-thought for speed. The NPC acts reactively in a fast-moving world, so
+        // long reasoning passes are not worth the latency. Servers that use a chat template with a
+        // thinking toggle need BOTH flags: enable_thinking=false plus reasoning_effort=none,
+        // because a server-default reasoning_effort (e.g. high) conflicts with enable_thinking=false.
+        final JsonObject thinkingKwargs = new JsonObject();
+        thinkingKwargs.addProperty("enable_thinking", false);
+        body.add("chat_template_kwargs", thinkingKwargs);
+        body.addProperty("reasoning_effort", "none");
+
         final String root = baseUrl.trim();
         final String trimmed = root.endsWith("/") ? root.substring(0, root.length() - 1) : root;
         final HttpRequest.Builder builder = HttpRequest.newBuilder()
