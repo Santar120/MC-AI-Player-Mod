@@ -857,10 +857,13 @@ public final class NpcCommand {
     /** Suggests true/false for the grow argument. */
     private static final SuggestionProvider<CommandSourceStack> SUGGEST_GROW = suggestKeys(new String[] {"true", "false"});
 
-    /** Suggests the names of spawned NPCs for commands that take a target argument. */
+    /**
+     * Suggests the names of spawned NPCs for commands that take a target argument. Wrapped as a
+     * ServerOnlyCustomSuggestion (via toBrigadier) because Minecraft 26.4's command system rejects
+     * raw lambda SuggestionProviders — they must be CustomSuggestion instances.
+     */
     private static final SuggestionProvider<CommandSourceStack> SUGGEST_NPC_NAMES =
-        (ctx, builder) -> {
-            final net.minecraft.server.MinecraftServer server = ctx.getSource().getServer();
+        ((net.minecraft.commands.suggestions.ServerOnlyCustomSuggestion) (server, ctx, builder) -> {
             for (final UUID uuid : NpcManager.trackedUuids()) {
                 for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
                     final Entity entity = level.getEntity(uuid);
@@ -873,7 +876,7 @@ public final class NpcCommand {
                 }
             }
             return builder.buildFuture();
-        };
+        }).toBrigadier();
 
     /**
      * Builds a suggestion provider that suggests the given fixed set of options. Uses a
