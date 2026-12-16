@@ -535,6 +535,29 @@ public final class NpcToolRegistry {
             final net.minecraft.core.BlockPos below = feet.below();
             sb.append("You stand on: ").append(describeBlock(level.getBlockState(below))).append(".\n");
 
+            // Explicit water status so the NPC knows when it is submerged/in water and can choose to
+            // swim out rather than trying to walk as if on land.
+            if (npc.isInWater() || level.getFluidState(feet).is(net.minecraft.tags.FluidTags.WATER)
+                    || level.getFluidState(feet.above()).is(net.minecraft.tags.FluidTags.WATER)) {
+                int waterDepth = 0;
+                for (int dy = 0; dy < 8; dy++) {
+                    if (level.getFluidState(feet.below(dy)).is(net.minecraft.tags.FluidTags.WATER)) {
+                        waterDepth++;
+                    } else {
+                        break;
+                    }
+                }
+                final boolean submerged = npc.isUnderWater();
+                sb.append("You are in water");
+                if (submerged) {
+                    sb.append(" and UNDERWATER (your head is submerged)");
+                }
+                sb.append(" — water depth below you is about ").append(waterDepth)
+                    .append(" block(s). You are NOT drowning (air is unlimited while in water), but ")
+                    .append("walking on land does not work here: use swim/move to get to shore or shallow ")
+                    .append("water, or move to a block with solid ground. Deep water is a hazard to route around.\n");
+            }
+
             // The adjacent leg-level block can stop horizontal movement even when it falls below
             // the normal eye-level sight line; report this immediate obstacle explicitly.
             final net.minecraft.core.BlockPos directlyAhead = feet.relative(facing);
