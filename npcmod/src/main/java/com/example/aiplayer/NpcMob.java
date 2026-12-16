@@ -136,6 +136,19 @@ public class NpcMob extends Mob {
         
         // Sync position to the linked Mannequin every tick
         syncToMannequin();
+
+        // Diagnostic: log movement once per second when the brain has an active path or is moving,
+        // to reveal whether pathfinding is actually translating into motion.
+        if (this.tickCount % 20 == 0) {
+            final boolean hasPath = getNavigation().getPath() != null && !getNavigation().getPath().isDone();
+            final boolean moving = getDeltaMovement().horizontalDistanceSqr() > 1.0E-4;
+            if (hasPath || moving) {
+                org.slf4j.LoggerFactory.getLogger(NpcMob.class).info(
+                    "[AI move-tick] brain={} pos={} hasPath={} moving={} vel={}",
+                    getUUID(), blockPosition().toShortString(), hasPath, moving,
+                    String.format("%.2f,%.2f,%.2f", getDeltaMovement().x, getDeltaMovement().y, getDeltaMovement().z));
+            }
+        }
     }
     
     /**

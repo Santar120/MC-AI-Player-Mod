@@ -22,6 +22,7 @@ import net.minecraft.world.phys.Vec3;
  * <p>Tools are added incrementally; this first set covers memory, chat, and perception.</p>
  */
 public final class NpcToolRegistry {
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(NpcToolRegistry.class);
     private static final double MINING_HORIZONTAL_RANGE = 1.8D;
     private static final double MAX_MINING_REACH = 5.0D;
     private static final double MAX_MINING_APPROACH_DISTANCE = 16.0D;
@@ -1960,6 +1961,10 @@ public final class NpcToolRegistry {
                     brain.getNavigation().stop();
                     final boolean pathStarted = brain.getNavigation().moveTo(
                         dest.getX() + 0.5, dest.getY() + 0.5, dest.getZ() + 0.5, 1.0);
+                    final net.minecraft.world.level.pathfinder.Path path = brain.getNavigation().getPath();
+                    LOGGER.info("[AI move] brain={} brainPos={} dest={} pathStarted={} pathFound={} pathNodes={}",
+                        brain.getUUID(), brain.blockPosition().toShortString(), dest.toShortString(),
+                        pathStarted, path != null, path == null ? 0 : path.getNodeCount());
                     if (pathStarted) {
                         // Face the destination.
                         final float yaw = (float) (Math.toDegrees(
@@ -1973,6 +1978,9 @@ public final class NpcToolRegistry {
                             + "before giving another move.";
                     }
                     // Pathfinding failed — fall through to the legacy system below.
+                } else {
+                    LOGGER.warn("[AI move] No NpcMob brain found for NPC {} — falling back to legacy movement.",
+                        npc.getUUID());
                 }
 
                 // Legacy fallback: hand-rolled route system.
