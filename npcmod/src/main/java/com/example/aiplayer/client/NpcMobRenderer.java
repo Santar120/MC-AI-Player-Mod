@@ -24,10 +24,12 @@ public final class NpcMobRenderer extends EntityRenderer<NpcMob, EntityRenderSta
     private static boolean registered = false;
 
     /**
-     * Subscribes to Forge's AddLayers event and registers the no-op NpcMob renderer into the
-     * client's entity-renderer map. Forge 26.4 does not expose a public "register entity renderer"
-     * event, so we reflectively read the (stable, non-obfuscated) renderers map from the event to
-     * insert our renderer. Must be called once from the client mod constructor.
+     * Subscribes to Forge's AddLayers event and registers the no-op NpcMob renderer. Forge 26.4
+     * builds the entity-renderer map as an immutable map and exposes no public registration hook,
+     * so we reflectively swap the EntityRenderDispatcher's (non-final) renderers field for a
+     * mutable copy that also contains our renderer. This runs on every renderer gather (including
+     * resource reloads), so the registration survives reloads. Must be called once from the client
+     * mod constructor.
      */
     public static void init() {
         if (registered) {
@@ -36,17 +38,22 @@ public final class NpcMobRenderer extends EntityRenderer<NpcMob, EntityRenderSta
         registered = true;
         net.minecraftforge.client.event.EntityRenderersEvent.AddLayers.BUS.addListener(event -> {
             try {
+                final EntityType<NpcMob> npcMobType = com.example.aiplayer.NpcManager.npcMobTypeOrNull();
+                if (npcMobType == null) {
+                    return;
+                }
+                final net.minecraft.client.renderer.entity.EntityRenderDispatcher dispatcher =
+                    net.minecraft.client.Minecraft.getInstance().getEntityRenderDispatcher();
                 final java.lang.reflect.Field field =
-                    net.minecraftforge.client.event.EntityRenderersEvent.AddLayers.class.getDeclaredField("renderers");
+                    net.minecraft.client.renderer.entity.EntityRenderDispatcher.class.getDeclaredField("renderers");
                 field.setAccessible(true);
                 @SuppressWarnings("unchecked")
-                final Map<EntityType<?>, EntityRenderer<?, ?>> renderers =
-                    (Map<EntityType<?>, EntityRenderer<?, ?>>) field.get(event);
-                final EntityType<NpcMob> npcMobType = com.example.aiplayer.NpcManager.npcMobTypeOrNull();
-                if (npcMobType != null) {
-                    renderers.put(npcMobType, new NpcMobRenderer(event.getContext()));
-                    LOGGER.info("Registered no-op NpcMob entity renderer");
-                }
+                final Map<EntityType<?>, EntityRenderer<?, ?>> current =
+                    (Map<EntityType<?>, EntityRenderer<?, ?>>) field.get(dispatcher);
+                final Map<EntityType<?>, EntityRenderer<?, ?>> updated = new java.util.HashMap<>(current);
+                updated.put(npcMobType, new NpcMobRenderer(event.getContext()));
+                field.set(dispatcher, updated);
+                LOGGER.info("Registered no-op NpcMob entity renderer");
             } catch (final ReflectiveOperationException e) {
                 LOGGER.error("Failed to register NpcMob entity renderer", e);
             }
