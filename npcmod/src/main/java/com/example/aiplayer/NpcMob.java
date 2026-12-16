@@ -1,0 +1,146 @@
+package com.example.aiplayer;
+
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
+import net.minecraft.world.entity.ai.control.JumpControl;
+import net.minecraft.world.entity.ai.control.MoveControl;
+import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.level.Level;
+
+/**
+ * The "brain" entity in the dual-entity NPC architecture.
+ * 
+ * This Mob does all the heavy lifting: pathfinding, movement, jumping, swimming,
+ * collision detection, and AI navigation. It's invisible to the player — the
+ * Mannequin (the "face") follows this entity's position and rotation.
+ * 
+ * The LLM brain (NpcAgent) makes decisions, and this entity executes them using
+ * Minecraft's built-in navigation systems instead of hand-rolled code.
+ */
+public class NpcMob extends Mob {
+    
+    // The UUID of the linked Mannequin (the "face" that the player sees)
+    private java.util.UUID linkedMannequinUuid;
+    
+    public NpcMob(final EntityType<? extends Mob> type, final Level level) {
+        super(type, level);
+        // This entity is invisible — the Mannequin is what the player sees
+        this.setInvisible(true);
+    }
+    
+    /**
+     * Sets the UUID of the Mannequin that this Mob is linked to.
+     * The Mannequin will follow this entity's position and rotation.
+     */
+    public void setLinkedMannequinUuid(final java.util.UUID uuid) {
+        this.linkedMannequinUuid = uuid;
+    }
+    
+    /**
+     * Gets the UUID of the linked Mannequin, or null if not linked.
+     */
+    public java.util.UUID getLinkedMannequinUuid() {
+        return this.linkedMannequinUuid;
+    }
+    
+    @Override
+    protected void addAdditionalSaveData(final net.minecraft.world.level.storage.ValueOutput output) {
+        super.addAdditionalSaveData(output);
+        if (this.linkedMannequinUuid != null) {
+            output.putString("LinkedMannequin", this.linkedMannequinUuid.toString());
+        }
+    }
+    
+    @Override
+    protected void readAdditionalSaveData(final net.minecraft.world.level.storage.ValueInput input) {
+        super.readAdditionalSaveData(input);
+        final java.util.Optional<String> uuidStr = input.getString("LinkedMannequin");
+        if (uuidStr.isPresent()) {
+            try {
+                this.linkedMannequinUuid = java.util.UUID.fromString(uuidStr.get());
+            } catch (final IllegalArgumentException e) {
+                // Invalid UUID, ignore
+            }
+        }
+    }
+    
+    @Override
+    protected PathNavigation createNavigation(final Level level) {
+        // Use GroundPathNavigation for land-based pathfinding
+        // This gives us A* pathfinding, obstacle avoidance, jump detection, etc.
+        return new GroundPathNavigation(this, level);
+    }
+    
+    @Override
+    public boolean isPickable() {
+        // The Mannequin is what the player interacts with, not this entity
+        return false;
+    }
+    
+    @Override
+    public boolean canBeCollidedWith(final net.minecraft.world.entity.Entity entity) {
+        // This entity is invisible and shouldn't block the player
+        return false;
+    }
+    
+    @Override
+    public boolean isPushable() {
+        // Don't push other entities — the Mannequin handles that
+        return false;
+    }
+    
+    @Override
+    public void push(final double x, final double y, final double z) {
+        // No-op — the Mannequin handles pushing
+    }
+    
+    @Override
+    public void tick() {
+        super.tick();
+        
+        // Sync position to the linked Mannequin every tick
+        syncToMannequin();
+    }
+    
+    /**
+     * Syncs this entity's position and rotation to the linked Mannequin.
+     * This is what makes the Mannequin "follow" the Mob.
+     */
+    private void syncToMannequin() {
+        final java.util.UUID mannequinUuid = this.getLinkedMannequinUuid();
+        if (mannequinUuid == null) {
+            return;
+        }
+        
+        // Find the Mannequin in the level
+        final net.minecraft.world.entity.Entity entity = this.level().getEntity(mannequinUuid);
+        if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
+            return;
+        }
+        
+        // Sync position, rotation, and velocity
+        mannequin.setPos(this.getX(), this.getY(), this.getZ());
+        mannequin.setYRot(this.getYRot());
+        mannequin.setYHeadRot(this.getYHeadRot());
+        mannequin.setDeltaMovement(this.getDeltaMovement());
+        
+        // Sync pose (standing, swimming, sleeping, etc.)
+        mannequin.setPose(this.getPose());
+        
+        // Sync air supply (for swimming/drowning)
+        mannequin.setAirSupply(this.getAirSupply());
+    }
+    
+    /**
+     * Creates the attribute supplier for this entity type.
+     * This is called during entity registration.
+     */
+    public static AttributeSupplier.Builder createAttributes() {
+        return Mob.createMobAttributes()
+            .add(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH, 20.0)
+            .add(net.minecraft.world.entity.ai.attributes.Attributes.MOVEMENT_SPEED, 0.3);
+    }
+}

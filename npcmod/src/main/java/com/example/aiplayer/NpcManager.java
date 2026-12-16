@@ -13,7 +13,9 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.decoration.Mannequin;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -187,7 +189,26 @@ public final class NpcManager {
 
     private NpcManager() {}
 
+    /** The registered entity type for the NpcMob "brain" entity. */
+    private static EntityType<NpcMob> NPC_MOB_TYPE;
+
     public static void register(final FMLJavaModLoadingContext context) {
+        // Register the NpcMob entity type (the "brain" in the dual-entity architecture)
+        final net.minecraft.resources.Identifier npcMobId = net.minecraft.resources.Identifier.tryParse("aiplayer:npc_mob");
+        final net.minecraft.resources.ResourceKey<EntityType<?>> npcMobKey = 
+            net.minecraft.resources.ResourceKey.create(
+                net.minecraft.core.registries.Registries.ENTITY_TYPE,
+                npcMobId
+            );
+        NPC_MOB_TYPE = EntityType.Builder.<NpcMob>of(NpcMob::new, MobCategory.MISC)
+            .sized(0.6F, 1.8F)
+            .build(npcMobKey);
+        net.minecraft.core.Registry.register(
+            net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE,
+            npcMobId,
+            NPC_MOB_TYPE
+        );
+
         TickEvent.ServerTickEvent.Pre.BUS.addListener(NpcManager::onServerTick);
         net.minecraftforge.event.entity.living.LivingDeathEvent.BUS.addListener(NpcManager::onLivingDeath);
         net.minecraftforge.event.entity.living.LivingHurtEvent.BUS.addListener(NpcManager::onLivingHurt);
@@ -807,22 +828,46 @@ public final class NpcManager {
     }
 
     /**
-     * Spawns a player-skinned NPC. Returns the spawned mannequin, or {@code null} if the
-     * entity could not be added to the world (e.g. duplicate UUID or already-removed entity).
+     * Spawns a player-skinned NPC using the dual-entity architecture:
+     * - NpcMob (the "brain"): invisible entity that does all pathfinding, movement, and AI
+     * - Mannequin (the "face"): visible entity that renders as a player and follows the brain
+     * 
+     * Returns the spawned mannequin (the "face"), or {@code null} if the entity could not be
+     * added to the world (e.g. duplicate UUID or already-removed entity).
      */
     public static Mannequin spawnNpc(final Level level, final String name, final ResolvableProfile profile, final Vec3 position, final float yaw) {
+        // Create the NpcMob "brain" entity (invisible, does all the navigation work)
+        final NpcMob brain = NPC_MOB_TYPE.create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+        if (brain == null) {
+            return null;
+        }
+        brain.absSnapTo(position.x, position.y, position.z, yaw, 0.0F);
+        
+        // Create the Mannequin "face" entity (visible, renders as a player)
         final Mannequin mannequin = new Mannequin(EntityTypes.MANNEQUIN, level);
         mannequin.setComponent(DataComponents.PROFILE, profile);
         mannequin.setCustomName(net.minecraft.network.chat.Component.literal(name));
         mannequin.setCustomNameVisible(true);
         mannequin.absSnapTo(position.x, position.y, position.z, yaw, 0.0F);
 
+        // Link the brain to the face
+        brain.setLinkedMannequinUuid(mannequin.getUUID());
+
         // Clean up any orphaned state for this UUID before registering (defensive).
         STATES.remove(mannequin.getUUID());
         NpcSpatialMemory.clear(mannequin.getUUID());
 
-        final boolean added = level.addFreshEntity(mannequin);
-        if (!added) {
+        // Add both entities to the world
+        final boolean brainAdded = level.addFreshEntity(brain);
+        final boolean mannequinAdded = level.addFreshEntity(mannequin);
+        if (!brainAdded || !mannequinAdded) {
+            // Rollback: remove whichever entity was added
+            if (brainAdded) {
+                brain.discard();
+            }
+            if (mannequinAdded) {
+                mannequin.discard();
+            }
             return null;
         }
 
