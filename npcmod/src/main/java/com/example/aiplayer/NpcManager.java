@@ -189,25 +189,27 @@ public final class NpcManager {
 
     private NpcManager() {}
 
-    /** The registered entity type for the NpcMob "brain" entity. */
-    private static EntityType<NpcMob> NPC_MOB_TYPE;
+    /**
+     * The registered entity type for the NpcMob "brain" entity. Registered via DeferredRegister so
+     * it happens at the RegisterEvent (when the entity_type registry is still writable) instead of
+     * during mod construction, when the built-in registries are already frozen.
+     */
+    private static final net.minecraftforge.registries.DeferredRegister<EntityType<?>> ENTITY_TYPES =
+        net.minecraftforge.registries.DeferredRegister.create(
+            net.minecraft.core.registries.Registries.ENTITY_TYPE, AIPlayerMod.MODID);
+
+    private static final net.minecraftforge.registries.RegistryObject<EntityType<NpcMob>> NPC_MOB_TYPE =
+        ENTITY_TYPES.register("npc_mob", () -> EntityType.Builder.<NpcMob>of(NpcMob::new, MobCategory.MISC)
+            .sized(0.6F, 1.8F)
+            .build(ENTITY_TYPES.key("npc_mob")));
+
+    public static EntityType<NpcMob> npcMobType() {
+        return NPC_MOB_TYPE.get();
+    }
 
     public static void register(final FMLJavaModLoadingContext context) {
-        // Register the NpcMob entity type (the "brain" in the dual-entity architecture)
-        final net.minecraft.resources.Identifier npcMobId = net.minecraft.resources.Identifier.tryParse("aiplayer:npc_mob");
-        final net.minecraft.resources.ResourceKey<EntityType<?>> npcMobKey = 
-            net.minecraft.resources.ResourceKey.create(
-                net.minecraft.core.registries.Registries.ENTITY_TYPE,
-                npcMobId
-            );
-        NPC_MOB_TYPE = EntityType.Builder.<NpcMob>of(NpcMob::new, MobCategory.MISC)
-            .sized(0.6F, 1.8F)
-            .build(npcMobKey);
-        net.minecraft.core.Registry.register(
-            net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE,
-            npcMobId,
-            NPC_MOB_TYPE
-        );
+        // Defer entity-type registration to the mod event bus (RegisterEvent), when the registry is writable.
+        ENTITY_TYPES.register(context.getModBusGroup());
 
         TickEvent.ServerTickEvent.Pre.BUS.addListener(NpcManager::onServerTick);
         net.minecraftforge.event.entity.living.LivingDeathEvent.BUS.addListener(NpcManager::onLivingDeath);
@@ -837,7 +839,7 @@ public final class NpcManager {
      */
     public static Mannequin spawnNpc(final Level level, final String name, final ResolvableProfile profile, final Vec3 position, final float yaw) {
         // Create the NpcMob "brain" entity (invisible, does all the navigation work)
-        final NpcMob brain = NPC_MOB_TYPE.create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+        final NpcMob brain = NPC_MOB_TYPE.get().create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
         if (brain == null) {
             return null;
         }
