@@ -209,8 +209,27 @@ public class NpcMob extends Mob {
             return;
         }
         
-        // Sync position, rotation, and velocity
-        mannequin.setPos(this.getX(), this.getY(), this.getZ());
+        // Move the face through the normal movement system instead of teleporting it with setPos.
+        // A per-tick teleport is not interpolated smoothly by the client (the face renders frozen),
+        // whereas moving it by the delta toward the brain uses the standard movement path the client
+        // syncs and interpolates. The brain moves in small steps, so the delta is small and the face
+        // tracks it closely; we clamp the step to avoid a large jump on the first sync.
+        final net.minecraft.world.phys.Vec3 target = this.position();
+        final net.minecraft.world.phys.Vec3 delta = target.subtract(mannequin.position());
+        // Safety: if the face is very far from the brain (world load, teleport, or drift), snap it
+        // back directly so it never gets stranded.
+        if (delta.horizontalDistanceSqr() > 64.0) {
+            mannequin.setPos(target.x, target.y, target.z);
+        } else {
+            final double maxStep = 1.5;
+            net.minecraft.world.phys.Vec3 step = delta;
+            if (delta.horizontalDistanceSqr() > maxStep * maxStep) {
+                final double scale = maxStep / delta.horizontalDistance();
+                step = new net.minecraft.world.phys.Vec3(
+                    delta.x * scale, Math.min(delta.y, maxStep), delta.z * scale);
+            }
+            mannequin.move(net.minecraft.world.entity.MoverType.SELF, step);
+        }
         mannequin.setYRot(this.getYRot());
         mannequin.setYHeadRot(this.getYHeadRot());
         mannequin.setDeltaMovement(this.getDeltaMovement());
