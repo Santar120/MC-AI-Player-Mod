@@ -105,6 +105,23 @@ public class NpcMob extends Mob {
     public void tick() {
         super.tick();
         
+        // Water safety: keep air supply topped up while in water to prevent drowning.
+        // The built-in Swim behavior handles movement, but we need to ensure the NPC
+        // doesn't drown while pathfinding or executing jobs in water.
+        final net.minecraft.core.BlockPos feetPos = blockPosition();
+        final boolean inWater = isInWater() 
+            || level().getFluidState(feetPos).is(net.minecraft.tags.FluidTags.WATER)
+            || level().getFluidState(feetPos.above()).is(net.minecraft.tags.FluidTags.WATER);
+        if (inWater) {
+            if (getAirSupply() < getMaxAirSupply()) {
+                setAirSupply(getMaxAirSupply());
+            }
+            // Keep the NPC's head above water by applying upward buoyancy
+            if (isUnderWater()) {
+                setDeltaMovement(getDeltaMovement().add(0, 0.1, 0));
+            }
+        }
+        
         // Execute jobs autonomously (fast, reactive layer)
         if (jobManager != null) {
             final boolean hadJob = jobManager.hasJobs();
