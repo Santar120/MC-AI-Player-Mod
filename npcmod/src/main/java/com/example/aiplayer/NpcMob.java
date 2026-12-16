@@ -107,7 +107,14 @@ public class NpcMob extends Mob {
         
         // Execute jobs autonomously (fast, reactive layer)
         if (jobManager != null) {
+            final boolean hadJob = jobManager.hasJobs();
             jobManager.tick(this, this.level());
+            final boolean hasJob = jobManager.hasJobs();
+            
+            // Publish control mode change if job state changed
+            if (hadJob != hasJob) {
+                publishControlMode();
+            }
         }
         
         // Sync position to the linked Mannequin every tick
@@ -119,6 +126,35 @@ public class NpcMob extends Mob {
      */
     public NpcJobManager getJobManager() {
         return jobManager;
+    }
+    
+    /**
+     * Publishes the current control mode to the spectator overlay.
+     */
+    private void publishControlMode() {
+        if (level().getServer() == null || linkedMannequinUuid == null) {
+            return;
+        }
+        
+        final String mode;
+        if (jobManager != null && jobManager.hasJobs()) {
+            final NpcJob currentJob = jobManager.getCurrentJob();
+            if (currentJob != null) {
+                mode = "AUTO - " + currentJob.getDescription();
+            } else {
+                mode = "AUTO - Queued (" + jobManager.getQueueSize() + " jobs)";
+            }
+        } else {
+            mode = "MANUAL - LLM control";
+        }
+        
+        com.example.aiplayer.network.NpcTracePacket.publish(
+            level().getServer(),
+            linkedMannequinUuid,
+            getCustomName() != null ? getCustomName().getString() : "NPC",
+            "CONTROL MODE",
+            mode
+        );
     }
     
     /**

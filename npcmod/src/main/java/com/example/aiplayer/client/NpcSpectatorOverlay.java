@@ -31,6 +31,7 @@ public final class NpcSpectatorOverlay {
     private static String mission = "";
     private static String currentTask = "";
     private static String observation = "";
+    private static String controlMode = "";
     private static int rightPage;
 
     private record TraceEvent(String type, String details, long time) {}
@@ -80,6 +81,7 @@ public final class NpcSpectatorOverlay {
             mission = "";
             currentTask = "";
             observation = "";
+            controlMode = "";
             rightPage = 0;
             EVENTS.clear();
             if (minecraft.options != null) {
@@ -102,6 +104,8 @@ public final class NpcSpectatorOverlay {
             currentTask = details;
         } else if ("OBSERVATION".equals(type)) {
             observation = details;
+        } else if ("CONTROL MODE".equals(type)) {
+            controlMode = details;
         } else if ("TOOL RESULT: perceive".equals(type)) {
             observation = details;
         } else if ("TOOL CALL: perceive".equals(type)) {
@@ -136,6 +140,7 @@ public final class NpcSpectatorOverlay {
         mission = "";
         currentTask = "";
         observation = "";
+        controlMode = "";
         rightPage = 0;
         EVENTS.clear();
     }
@@ -188,8 +193,11 @@ public final class NpcSpectatorOverlay {
             y = drawDataSection(graphics, font, "GOALS & SUBGOALS", mission, contentXLeft, y,
                 contentWidth, Math.max(5, (bottom - y - 100) / 9), bottom - 8);
             y += 5;
-            drawDataSection(graphics, font, "STATUS", state, contentXLeft, y,
+            y = drawDataSection(graphics, font, "STATUS", state, contentXLeft, y,
                 contentWidth, 12, bottom - 8);
+            y += 5;
+            drawDataSection(graphics, font, "CONTROL MODE", controlMode, contentXLeft, y,
+                contentWidth, 3, bottom - 8);
 
             y = top + 9;
             final String rightTitle = switch (rightPage) {

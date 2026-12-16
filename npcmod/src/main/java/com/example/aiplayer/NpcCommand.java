@@ -147,6 +147,13 @@ public final class NpcCommand {
                     .then(Commands.literal("stop").executes(NpcCommand::stopSpectating))
                     .then(Commands.argument("target", StringArgument.word()).executes(NpcCommand::spectate))
             )
+            .then(            Commands.literal("debug")
+                .requires(CHEAT_CHECK)
+                .then(Commands.argument("target", StringArgument.word())
+                    .then(Commands.literal("state").executes(NpcCommand::debugState))
+                    .then(Commands.literal("sync").executes(NpcCommand::debugSync))
+                    .then(Commands.literal("pathfinding").executes(NpcCommand::debugPathfinding))
+                    .then(Commands.literal("test-job").executes(NpcCommand::debugTestJob))))
             .then(Commands.literal("list").executes(NpcCommand::list))
             .then(Commands.literal("sleepall").requires(CHEAT_CHECK).executes(NpcCommand::sleepAll));
     }
@@ -433,6 +440,137 @@ public final class NpcCommand {
                 if (entity != null && entity.getCustomName() != null
                     && entity.getCustomName().getString().toLowerCase().equals(lowerTarget)) {
                     return entity;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int debugState(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = findNpcByName(source, target);
+        if (mannequin == null) {
+            source.sendFailure(Component.literal("NPC not found: " + target));
+            return 0;
+        }
+        
+        // Find the linked NpcMob (brain)
+        final NpcMob brain = findNpcMobForMannequin(source, mannequin);
+        
+        final String summary = NpcDebug.getNpcStateSummary(mannequin, brain);
+        source.sendSuccess(() -> Component.literal(summary), false);
+        return 1;
+    }
+    
+    private static int debugSync(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = findNpcByName(source, target);
+        if (mannequin == null) {
+            source.sendFailure(Component.literal("NPC not found: " + target));
+            return 0;
+        }
+        
+        final NpcMob brain = findNpcMobForMannequin(source, mannequin);
+        if (brain == null) {
+            source.sendFailure(Component.literal("NpcMob (brain) not found for NPC: " + target));
+            return 0;
+        }
+        
+        final String syncInfo = NpcDebug.checkEntitySync(mannequin, brain);
+        source.sendSuccess(() -> Component.literal(syncInfo), false);
+        return 1;
+    }
+    
+    private static int debugPathfinding(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = findNpcByName(source, target);
+        if (mannequin == null) {
+            source.sendFailure(Component.literal("NPC not found: " + target));
+            return 0;
+        }
+        
+        final NpcMob brain = findNpcMobForMannequin(source, mannequin);
+        if (brain == null) {
+            source.sendFailure(Component.literal("NpcMob (brain) not found for NPC: " + target));
+            return 0;
+        }
+        
+        final String pathInfo = NpcDebug.monitorPathfinding(brain);
+        source.sendSuccess(() -> Component.literal(pathInfo), false);
+        return 1;
+    }
+    
+    private static int debugTestJob(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = findNpcByName(source, target);
+        if (mannequin == null) {
+            source.sendFailure(Component.literal("NPC not found: " + target));
+            return 0;
+        }
+        
+        final NpcMob brain = findNpcMobForMannequin(source, mannequin);
+        if (brain == null) {
+            source.sendFailure(Component.literal("NpcMob (brain) not found for NPC: " + target));
+            return 0;
+        }
+        
+        final String testResult = NpcDebug.testJobSystem(brain, source.getLevel());
+        source.sendSuccess(() -> Component.literal(testResult), false);
+        return 1;
+    }
+    
+    private static net.minecraft.world.entity.decoration.Mannequin findNpcByName(
+            final CommandSourceStack source, final String nameOrUuid) {
+        // Try UUID first
+        try {
+            final UUID uuid = UUID.fromString(nameOrUuid);
+            for (final net.minecraft.server.level.ServerLevel level : source.getServer().getAllLevels()) {
+                final Entity entity = level.getEntity(uuid);
+                if (entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin) {
+                    return mannequin;
+                }
+            }
+        } catch (final IllegalArgumentException e) {
+            // Not a UUID, try name
+        }
+        
+        // Try name
+        for (final UUID uuid : NpcManager.trackedUuids()) {
+            for (final net.minecraft.server.level.ServerLevel level : source.getServer().getAllLevels()) {
+                final Entity entity = level.getEntity(uuid);
+                if (entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin) {
+                    final String entityName = mannequin.getCustomName() != null 
+                        ? mannequin.getCustomName().getString() : "";
+                    if (entityName.equalsIgnoreCase(nameOrUuid)) {
+                        return mannequin;
+                    }
+                }
+            }
+        }
+        
+        return null;
+    }
+    
+    private static NpcMob findNpcMobForMannequin(final CommandSourceStack source, 
+            final net.minecraft.world.entity.decoration.Mannequin mannequin) {
+        final net.minecraft.world.entity.EntityType<NpcMob> npcMobType = 
+            (net.minecraft.world.entity.EntityType<NpcMob>) net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE
+                .getValue(net.minecraft.resources.Identifier.tryParse("aiplayer:npc_mob"));
+        if (npcMobType == null) {
+            return null;
+        }
+        
+        for (final net.minecraft.server.level.ServerLevel level : source.getServer().getAllLevels()) {
+            for (final Entity entity : level.getAllEntities()) {
+                if (entity instanceof NpcMob mob) {
+                    if (mob.getLinkedMannequinUuid() != null 
+                            && mob.getLinkedMannequinUuid().equals(mannequin.getUUID())) {
+                        return mob;
+                    }
                 }
             }
         }
