@@ -4,7 +4,9 @@ import com.mojang.blaze3d.platform.InputConstants;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -151,11 +153,14 @@ public final class NpcSpectatorOverlay {
             return;
         }
         if (key == InputConstants.KEY_RIGHT || key == InputConstants.KEY_DOWN) {
-            rightPage = (rightPage + 1) % 3;
+            rightPage = (rightPage + 1) % RIGHT_PAGE_COUNT;
         } else if (key == InputConstants.KEY_LEFT || key == InputConstants.KEY_UP) {
-            rightPage = (rightPage + 1) % 3;
+            rightPage = (rightPage + 1) % RIGHT_PAGE_COUNT;
         }
     }
+
+    /** Number of right-panel pages: status, surroundings, inventory, grids, lattice. */
+    private static final int RIGHT_PAGE_COUNT = 5;
 
     private static final class TraceLayer implements ForgeLayer {
         @Override
@@ -200,89 +205,142 @@ public final class NpcSpectatorOverlay {
                 contentWidth, 3, bottom - 8);
 
             y = top + 9;
+            final Map<String, String> sections = parsePerceiveSections(observation);
             final String rightTitle = switch (rightPage) {
-                case 0 -> "OBSERVATION & ACTIONS  [1/3]";
-                case 1 -> "LOCAL WALK GRID  [2/3]";
-                default -> "EXPLORED 3D LATTICE  [3/3]";
+                case 0 -> "STATUS & ACTIONS  [1/" + RIGHT_PAGE_COUNT + "]";
+                case 1 -> "SURROUNDINGS  [2/" + RIGHT_PAGE_COUNT + "]";
+                case 2 -> "INVENTORY  [3/" + RIGHT_PAGE_COUNT + "]";
+                case 3 -> "LOCAL GRIDS  [4/" + RIGHT_PAGE_COUNT + "]";
+                default -> "EXPLORED 3D LATTICE  [5/" + RIGHT_PAGE_COUNT + "]";
             };
             graphics.text(font, rightTitle, contentXRight, y, 0xFFFFFFFF);
             y += 17;
-            if (rightPage == 0) {
-                y = drawSection(graphics, font, "WHAT THE NPC SEES", withoutGrid(observation), contentXRight, y,
-                    contentWidth, Math.min(14, Math.max(5, (bottom - y - 145) / 9)), bottom - 8);
-                y += 6;
-                graphics.fill(contentXRight, y, contentXRight + contentWidth, y + 1, 0xFF526274);
-                y += 6;
-                graphics.text(font, "RECENT ACTIONS", contentXRight, y, 0xFF8FC8F2);
-                y += 13;
-                final List<TraceEvent> events = new ArrayList<>(EVENTS);
-                for (int i = events.size() - 1; i >= 0 && y < bottom - 25; i--) {
-                    final TraceEvent traceEvent = events.get(i);
-                    final String label = age(traceEvent.time()) + " | " + traceEvent.type();
-                    graphics.text(font, label, contentXRight, y, 0xFFFFD27A);
-                    y += 11;
-                    y = drawText(graphics, font, traceEvent.details(), contentXRight, y,
-                        contentWidth, 3, bottom - 24, 0xFFE8E8E8);
-                    y += 4;
+            switch (rightPage) {
+                case 0 -> {
+                    y = drawSection(graphics, font, "NPC STATUS", sections.getOrDefault("status", ""),
+                        contentXRight, y, contentWidth, Math.min(16, Math.max(5, (bottom - y - 145) / 9)),
+                        bottom - 8);
+                    y += 6;
+                    graphics.fill(contentXRight, y, contentXRight + contentWidth, y + 1, 0xFF526274);
+                    y += 6;
+                    y = drawRecentActions(graphics, font, contentXRight, y, contentWidth, bottom);
                 }
-            } else if (rightPage == 1) {
-                drawGridPage(graphics, font, observation, contentXRight, y, contentWidth, bottom - 28);
-            } else {
-                drawLatticePage(graphics, font, observation, contentXRight, y, contentWidth, bottom - 28);
+                case 1 -> {
+                    y = drawSection(graphics, font, "IN FRONT OF YOU", sections.getOrDefault("inFront", ""),
+                        contentXRight, y, contentWidth, Math.min(12, Math.max(4, (bottom - y - 60) / 9)),
+                        bottom - 8);
+                    y += 6;
+                    drawSection(graphics, font, "NEARBY ENTITIES", sections.getOrDefault("entities", ""),
+                        contentXRight, y, contentWidth, Math.max(3, (bottom - y - 10) / 9), bottom - 8);
+                }
+                case 2 -> drawSection(graphics, font, "INVENTORY", sections.getOrDefault("inventory", ""),
+                    contentXRight, y, contentWidth, Math.max(4, (bottom - y - 10) / 9), bottom - 8);
+                case 3 -> drawGridPage(graphics, font, observation, contentXRight, y, contentWidth, bottom - 28);
+                default -> drawLatticePage(graphics, font, observation, contentXRight, y, contentWidth, bottom - 28);
             }
             graphics.fill(rightX + 1, bottom - 20, rightX + width - 1, bottom - 1, 0xE018202C);
             graphics.text(font, "CURSOR FREE  |  ARROWS: PAGE  |  /ai-player spectate stop",
                 contentXRight, bottom - 14, 0xFFB7C7D8);
         }
 
-        private static String withoutGrid(final String content) {
-            if (content == null || content.isBlank()) {
-                return content;
+        /**
+         * Splits the raw perceive observation into named text sections so each can be shown on its
+         * own page. Returns a map keyed by section name ("status", "inFront", "entities",
+         * "inventory"). Grid and lattice sections are intentionally excluded — they have dedicated
+         * pages with custom renderers.
+         */
+        private static Map<String, String> parsePerceiveSections(final String observation) {
+            final Map<String, String> sections = new LinkedHashMap<>();
+            if (observation == null || observation.isBlank()) {
+                return sections;
             }
-            final StringBuilder result = new StringBuilder();
-            final boolean hasGridEnd = content.contains("End walk-surface grid.");
-            boolean inGrid = false;
-            boolean inHeadGrid = false;
-            boolean inLattice = false;
-            for (final String line : content.split("\\R")) {
-                if (line.startsWith("Nearby head-level grid")) {
-                    inHeadGrid = true;
-                    continue;
-                }
-                if (inHeadGrid) {
-                    if (line.startsWith("End head-level grid.")
-                            || line.startsWith("Head-level legend:")) {
-                        inHeadGrid = false;
+            final StringBuilder current = new StringBuilder();
+            String section = null;
+            String skipUntil = null;
+            for (final String line : observation.split("\\R")) {
+                // Grid and lattice blocks are rendered by dedicated pages; skip their lines but keep
+                // parsing for the text sections that follow them.
+                if (skipUntil != null) {
+                    if (line.startsWith(skipUntil)) {
+                        skipUntil = null;
                     }
                     continue;
                 }
-                if (line.startsWith("Nearby walk-surface grid")) {
-                    inGrid = true;
+                final String gridEnd = gridOrLatticeEndMarker(line);
+                if (gridEnd != null) {
+                    skipUntil = gridEnd;
                     continue;
                 }
-                if (inGrid) {
-                    if (line.startsWith("End walk-surface grid.")
-                            || (!hasGridEnd && line.startsWith("Grid legend:"))) {
-                        inGrid = false;
+                final String next = sectionForLine(line);
+                if (next != null) {
+                    if (section != null) {
+                        sections.put(section, current.toString().trim());
                     }
-                    continue;
+                    section = next;
+                    current.setLength(0);
                 }
-                if (line.startsWith("Remembered 3D lattice:")) {
-                    inLattice = true;
-                    continue;
-                }
-                if (inLattice) {
-                    if (line.startsWith("End remembered 3D lattice.")) {
-                        inLattice = false;
+                if (section != null) {
+                    if (!current.isEmpty()) {
+                        current.append('\n');
                     }
-                    continue;
+                    current.append(line);
                 }
-                if (!result.isEmpty()) {
-                    result.append('\n');
-                }
-                result.append(line);
             }
-            return result.toString();
+            if (section != null) {
+                sections.put(section, current.toString().trim());
+            }
+            return sections;
+        }
+
+        /**
+         * If this line starts a grid or lattice block, returns the marker that ends that block so
+         * the parser can skip it; otherwise null.
+         */
+        private static String gridOrLatticeEndMarker(final String line) {
+            if (line.startsWith("Nearby head-level grid")) {
+                return "End head-level grid.";
+            }
+            if (line.startsWith("Nearby walk-surface grid")) {
+                return "End walk-surface grid.";
+            }
+            if (line.startsWith("Remembered 3D lattice:")) {
+                return "End remembered 3D lattice.";
+            }
+            return null;
+        }
+
+        /** Returns the section name this line starts, or null if it continues the current section. */
+        private static String sectionForLine(final String line) {
+            if (line.startsWith("You are at ")) {
+                return "status";
+            }
+            if (line.startsWith("In front of you:")) {
+                return "inFront";
+            }
+            if (line.startsWith("Nearby entities:")) {
+                return "entities";
+            }
+            if (line.startsWith("Your inventory:")) {
+                return "inventory";
+            }
+            return null;
+        }
+
+        private static int drawRecentActions(final GuiGraphicsExtractor graphics, final Font font,
+                                             final int x, final int y, final int width, final int bottom) {
+            graphics.text(font, "RECENT ACTIONS", x, y, 0xFF8FC8F2);
+            int currentY = y + 13;
+            final List<TraceEvent> events = new ArrayList<>(EVENTS);
+            for (int i = events.size() - 1; i >= 0 && currentY < bottom - 25; i--) {
+                final TraceEvent traceEvent = events.get(i);
+                final String label = age(traceEvent.time()) + " | " + traceEvent.type();
+                graphics.text(font, label, x, currentY, 0xFFFFD27A);
+                currentY += 11;
+                currentY = drawText(graphics, font, traceEvent.details(), x, currentY,
+                    width, 3, bottom - 24, 0xFFE8E8E8);
+                currentY += 4;
+            }
+            return currentY;
         }
 
         private static void drawGridPage(final GuiGraphicsExtractor graphics, final Font font,
