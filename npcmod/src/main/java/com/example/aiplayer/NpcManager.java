@@ -1204,9 +1204,11 @@ public final class NpcManager {
 
                 state.tick++;
                 tickMining(mannequin, state, level);
-                // Water safety runs independently of the LLM and temporarily owns movement while
-                // the NPC is in water, unless it has an explicit through-water destination.
-                tickWaterSafety(mannequin, state, level);
+                // DISABLED: Old hand-rolled water safety system.
+                // The NpcMob has built-in swimming behavior (Swim goal, buoyancy, air management).
+                // Kept here for reference; will be removed once the new system is fully validated.
+                //
+                // tickWaterSafety(mannequin, state, level);
                 // Relationships: follow friends, and defend against enemies/attacks. Always runs —
                 // defending yourself works in water too.
                 tickRelationships(mannequin, state, level);
