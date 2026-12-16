@@ -1210,24 +1210,26 @@ public final class NpcManager {
                 // Relationships: follow friends, and defend against enemies/attacks. Always runs —
                 // defending yourself works in water too.
                 tickRelationships(mannequin, state, level);
-                // Give an explicit smooth-walk route exclusive movement control. Bed-seeking and
-                // ambient behaviors must not overwrite its direction or carry it past the target.
-                if (!state.inWaterRescueActive && state.miningJob == null) {
-                    if (state.walkTarget != null) {
-                        tickPointToPointWalk(mannequin, state);
-                    } else {
-                        // Auto bed-seeking: at night (or when tired), walk to a nearby bed and sleep.
-                        tickBedSeeking(mannequin, state, level);
-                        if (!state.autonomous && state.sleepTarget == null && !mannequin.isSleeping()) {
-                            switch (state.behavior) {
-                                case JUMP_IN_CIRCLES -> tickJumpInCircles(mannequin, state);
-                                case WANDER -> tickWander(mannequin, state);
-                                case FOLLOW -> tickFollow(mannequin, state, level);
-                                default -> {}
-                            }
-                        }
-                    }
-                }
+                // DISABLED: Old hand-rolled movement system.
+                // Movement is now handled by NpcMob's built-in PathNavigation, MoveControl,
+                // and JumpControl. The brain entity syncs position to the Mannequin every tick.
+                // Kept here for reference; will be removed once the new system is fully validated.
+                //
+                // if (!state.inWaterRescueActive && state.miningJob == null) {
+                //     if (state.walkTarget != null) {
+                //         tickPointToPointWalk(mannequin, state);
+                //     } else {
+                //         tickBedSeeking(mannequin, state, level);
+                //         if (!state.autonomous && state.sleepTarget == null && !mannequin.isSleeping()) {
+                //             switch (state.behavior) {
+                //                 case JUMP_IN_CIRCLES -> tickJumpInCircles(mannequin, state);
+                //                 case WANDER -> tickWander(mannequin, state);
+                //                 case FOLLOW -> tickFollow(mannequin, state, level);
+                //                 default -> {}
+                //             }
+                //         }
+                //     }
+                // }
             }
 
             // Kick off LLM-driven autonomous turns for autonomous NPCs (runs off-thread).
