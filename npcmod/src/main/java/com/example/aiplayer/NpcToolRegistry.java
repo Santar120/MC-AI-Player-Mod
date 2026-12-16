@@ -470,10 +470,12 @@ public final class NpcToolRegistry {
         public String description() {
             return "Perceive your surroundings in detail, like looking at a scene: the blocks directly "
                 + "in front of you, the block you stand on, the light level, and nearby entities and "
-                + "players, plus a north-up 11x11 X/Z grid showing the nearest visible walkable surface within "
-                + GRID_VERTICAL_SCAN_RANGE + " blocks above or below each cell (relative Y; this is not a full 3D voxel map). "
-                + "Grid material symbols have a nearby legend with block names and tags; '?' means no confirmed "
-                + "visible surface, not empty space. Use this before choosing a route or acting.";
+                + "players, plus two north-up 11x11 X/Z grids. The head-level grid shows the block at your "
+                + "face height (one block above your feet) in each column: '.' is clear, a letter is a solid "
+                + "block, '~' water, '!' lava. The walk-surface grid shows the nearest visible walkable surface "
+                + "within " + GRID_VERTICAL_SCAN_RANGE + " blocks above or below each cell (relative Y; this is not "
+                + "a full 3D voxel map). Grid material symbols have a nearby legend with block names and tags; "
+                + "'?' means no confirmed visible surface, not empty space. Use this before choosing a route or acting.";
         }
 
         @Override
@@ -727,6 +729,29 @@ public final class NpcToolRegistry {
                 }
             }
 
+            // Head-level grid: what occupies the block at face height (feet + 1) in each column.
+            // This is the "can I walk through here at head height" view, complementary to the
+            // walk-surface grid below which shows the ground under each column.
+            output.append("Nearby head-level grid (11x11 X/Z; north is top; each cell shows the block at your ")
+                .append("face height, one block above your feet; . = clear, a letter = solid block of that ")
+                .append("material, ~ = water, ! = lava):\n");
+            output.append("      ");
+            for (int dx = -gridRadius; dx <= gridRadius; dx++) {
+                output.append(String.format("%-4s", "x" + (dx > 0 ? "+" : "") + dx));
+            }
+            output.append('\n');
+            for (int dz = -gridRadius; dz <= gridRadius; dz++) {
+                output.append("z").append(String.format("%+d", dz)).append(" ");
+                for (int dx = -gridRadius; dx <= gridRadius; dx++) {
+                    output.append(String.format("%-4s",
+                        describeHeadGridCell(level, feet, dx, dz, palette)));
+                }
+                output.append('\n');
+            }
+            output.append("Head-level legend: @ you; . clear at face height; a letter = solid block; ")
+                .append("~ water; ! lava; * = material not in the palette below.\n");
+            output.append("End head-level grid.\n");
+
             output.append("Nearby walk-surface grid (11x11 X/Z; north is top; each cell shows the nearest visible ")
                 .append("walkable surface found within Y +/-").append(GRID_VERTICAL_SCAN_RANGE)
                 .append(" of your feet; ? means unknown/occluded):\n");
@@ -865,6 +890,34 @@ public final class NpcToolRegistry {
             final char materialSymbol = symbol == null ? '*' : symbol;
             return (cell.blocked() ? "#" : "") + materialSymbol
                 + (cell.blocked() ? "" : signedHeight(cell.height()));
+        }
+
+        /**
+         * Describes the block occupying the NPC's face-height row (feet + 1) for a given column
+         * offset, for the head-level grid. Returns a single character: "@" for the NPC's own cell,
+         * "." when the head-level block is passable, "~"/"!" for water/lava, or the material's
+         * palette symbol (or "*" when unmapped) when solid.
+         */
+        private String describeHeadGridCell(final net.minecraft.world.level.Level level,
+                                            final net.minecraft.core.BlockPos feet,
+                                            final int dx, final int dz,
+                                            final java.util.Map<net.minecraft.world.level.block.Block, Character> palette) {
+            if (dx == 0 && dz == 0) {
+                return "@";
+            }
+            final net.minecraft.core.BlockPos head = feet.offset(dx, 1, dz);
+            final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(head);
+            if (state.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) {
+                return "!";
+            }
+            if (state.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) {
+                return "~";
+            }
+            if (state.isAir() || state.getCollisionShape(level, head).isEmpty()) {
+                return ".";
+            }
+            final Character symbol = palette.get(state.getBlock());
+            return symbol == null ? "*" : symbol.toString();
         }
 
         private WalkGridCell describeWalkGridCell(final net.minecraft.world.level.Level level,
@@ -1343,6 +1396,12 @@ public final class NpcToolRegistry {
                 return "Failed to place the block at (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ").";
             }
 
+            // Keep the remembered lattice in sync so the grid does not show stale surface info.
+            final net.minecraft.server.MinecraftServer latticeServer = npc.level().getServer();
+            if (latticeServer != null) {
+                NpcSpatialMemory.recordBlockChange(latticeServer, npc, target);
+            }
+
             final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, foundSlot);
             stack.shrink(1);
             NpcData.setItem(npc, foundSlot, stack);
@@ -1584,6 +1643,11 @@ public final class NpcToolRegistry {
                         + "Stop and inspect the world and inventory before retrying.";
                 }
                 placed++;
+            }
+
+            // Keep the remembered lattice in sync so the grid does not show stale surface info.
+            for (final net.minecraft.core.BlockPos target : targets) {
+                NpcSpatialMemory.recordBlockChange(activeServer, npc, target);
             }
 
             for (final net.minecraft.core.BlockPos target : targets) {

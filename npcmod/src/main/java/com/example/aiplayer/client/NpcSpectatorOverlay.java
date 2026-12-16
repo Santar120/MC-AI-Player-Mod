@@ -242,8 +242,20 @@ public final class NpcSpectatorOverlay {
             final StringBuilder result = new StringBuilder();
             final boolean hasGridEnd = content.contains("End walk-surface grid.");
             boolean inGrid = false;
+            boolean inHeadGrid = false;
             boolean inLattice = false;
             for (final String line : content.split("\\R")) {
+                if (line.startsWith("Nearby head-level grid")) {
+                    inHeadGrid = true;
+                    continue;
+                }
+                if (inHeadGrid) {
+                    if (line.startsWith("End head-level grid.")
+                            || line.startsWith("Head-level legend:")) {
+                        inHeadGrid = false;
+                    }
+                    continue;
+                }
                 if (line.startsWith("Nearby walk-surface grid")) {
                     inGrid = true;
                     continue;
@@ -276,87 +288,161 @@ public final class NpcSpectatorOverlay {
         private static void drawGridPage(final GuiGraphicsExtractor graphics, final Font font,
                                         final String observation, final int x, final int y,
                                         final int width, final int bottom) {
-            final List<String[]> rows = new ArrayList<>();
-            final List<String> paletteEntries = new ArrayList<>();
-            final boolean hasGridEnd = observation != null && observation.contains("End walk-surface grid.");
+            final List<String[]> headRows = parseGridRows(observation, "Nearby head-level grid",
+                "End head-level grid.", "Head-level legend:");
+            final List<String[]> feetRows = parseGridRows(observation, "Nearby walk-surface grid",
+                "End walk-surface grid.", "Grid legend:");
+            final List<String> paletteEntries = parsePaletteEntries(observation);
             String unmappedSummary = "";
-            boolean inGrid = false;
             if (observation != null) {
                 for (final String line : observation.split("\\R")) {
-                    if (line.startsWith("Nearby walk-surface grid")) {
-                        inGrid = true;
-                        continue;
-                    }
-                    if (inGrid && (line.startsWith("End walk-surface grid.")
-                            || (!hasGridEnd && line.startsWith("Grid legend:")))) {
+                    if (line.startsWith("Unmapped nearby materials")) {
+                        unmappedSummary = line;
                         break;
                     }
-                    if (inGrid && line.startsWith("z")) {
-                        final String[] cells = line.trim().split("\\s+");
-                        if (cells.length > 1) {
-                            rows.add(cells);
-                        }
-                    } else if (inGrid && line.startsWith("Palette ")) {
-                        paletteEntries.add(compactPaletteEntry(line.substring("Palette ".length())));
-                    } else if (inGrid && line.startsWith("Unmapped nearby materials")) {
-                        unmappedSummary = line;
-                    }
                 }
-
             }
+
             graphics.text(font, "NORTH (Z-) AT TOP  |  CENTERED ON NPC", x, y, 0xFFB7C7D8);
-            final int gridSize = rows.size();
-            if (gridSize < 3 || gridSize % 2 == 0
-                    || rows.stream().anyMatch(row -> row.length != gridSize + 1)) {
-                graphics.text(font, "No grid data available yet.", x, y + 22, 0xFFE8E8E8);
+            int cursor = y + 14;
+
+            final boolean hasHead = isValidGrid(headRows);
+            final boolean hasFeet = isValidGrid(feetRows);
+            if (!hasHead && !hasFeet) {
+                graphics.text(font, "No grid data available yet.", x, cursor + 8, 0xFFE8E8E8);
                 return;
             }
 
+            // Square cells sized to fit both grids (plus labels/legend) in the available height.
+            final int gridSize = Math.max(headRows.size(), feetRows.size());
             final int radius = gridSize / 2;
             final int labelWidth = font.width("z-" + radius) + 8;
-            final int cellWidth = Math.max(17, Math.min(28, (width - labelWidth) / gridSize));
-            final int cellHeight = 14;
-            final int tableWidth = labelWidth + cellWidth * gridSize;
-            final int gridX = x + Math.max(0, (width - tableWidth) / 2);
-            int gridY = y + 20;
-            for (int col = -radius; col <= radius; col++) {
-                final String label = "x" + (col > 0 ? "+" : "") + col;
-                drawCentered(graphics, font, label, gridX + labelWidth + (col + radius) * cellWidth,
-                    gridY, cellWidth, 10, 0xFF8FC8F2);
-            }
-            gridY += 12;
+            final int maxCellByWidth = (width - labelWidth) / Math.max(1, gridSize);
+            // Per grid: title (9) + x-label row (10) + gridSize rows. Two grids + a gap + legend.
+            final int fixedHeight = 9 + 10 + 6 + 9 + 10 + 18; // titles, label rows, gap, legend
+            final int cell = Math.max(10,
+                Math.min(maxCellByWidth, (bottom - cursor - fixedHeight) / (2 * gridSize)));
 
-            for (int row = 0; row < gridSize; row++) {
-                graphics.text(font, rows.get(row)[0], gridX, gridY + 7, 0xFF8FC8F2);
-                for (int col = 0; col < gridSize; col++) {
-                    final String cell = rows.get(row)[col + 1];
-                    final int cellX = gridX + labelWidth + col * cellWidth;
-                    final int cellY = gridY + 2;
-                    graphics.fill(cellX, cellY, cellX + cellWidth - 2, cellY + cellHeight - 2,
-                        gridColor(cell));
-                    drawCentered(graphics, font, cell, cellX, cellY + 7, cellWidth - 2,
-                        cellHeight - 2, 0xFFFFFFFF);
-                }
-                gridY += cellHeight;
+            if (hasHead) {
+                cursor = drawSingleGrid(graphics, font, headRows, x, cursor, width, cell,
+                    "HEAD LEVEL (face height)", 0xFF7FD4A8);
+            }
+            if (hasFeet) {
+                cursor = drawSingleGrid(graphics, font, feetRows, x, cursor + 4, width, cell,
+                    "FEET LEVEL (walk surface)", 0xFF8FC8F2);
             }
 
-            gridY += 6;
+            cursor += 4;
             final List<String> legendLines = List.of(
-                "@ you | ~ water | ! lava | ? unknown",
-                "a = walkable material; #a = obstacle; * = unmapped",
-                "Height relative; >1 needs route.",
-                "Up to 32 active; symbols recycle after 3 observations outside palette."
+                "Head: . clear | letter solid | ~ water | ! lava",
+                "Feet: a material | #a obstacle | ~ water | ? unknown",
+                "Height relative; >1 needs a route."
             );
             for (final String line : legendLines) {
-                if (gridY + 8 > bottom) {
+                if (cursor + 8 > bottom) {
                     return;
                 }
-                graphics.text(font, line, x, gridY, 0xFFB7C7D8);
-                gridY += 9;
+                graphics.text(font, line, x, cursor, 0xFFB7C7D8);
+                cursor += 9;
             }
+            drawPalette(graphics, font, paletteEntries, unmappedSummary, x, cursor, width, bottom);
+        }
+
+        /** Parses the z-rows of a named grid section from the observation text. */
+        private static List<String[]> parseGridRows(final String observation, final String headerPrefix,
+                                                    final String endMarker, final String legendPrefix) {
+            final List<String[]> rows = new ArrayList<>();
+            if (observation == null) {
+                return rows;
+            }
+            boolean inGrid = false;
+            for (final String line : observation.split("\\R")) {
+                if (line.startsWith(headerPrefix)) {
+                    inGrid = true;
+                    continue;
+                }
+                if (inGrid && (line.startsWith(endMarker) || line.startsWith(legendPrefix))) {
+                    break;
+                }
+                if (inGrid && line.startsWith("z")) {
+                    final String[] cells = line.trim().split("\\s+");
+                    if (cells.length > 1) {
+                        rows.add(cells);
+                    }
+                }
+            }
+            return rows;
+        }
+
+        private static List<String> parsePaletteEntries(final String observation) {
+            final List<String> paletteEntries = new ArrayList<>();
+            if (observation == null) {
+                return paletteEntries;
+            }
+            boolean inGrid = false;
+            for (final String line : observation.split("\\R")) {
+                if (line.startsWith("Nearby walk-surface grid")) {
+                    inGrid = true;
+                    continue;
+                }
+                if (inGrid && line.startsWith("End walk-surface grid.")) {
+                    inGrid = false;
+                    continue;
+                }
+                if (inGrid && line.startsWith("Palette ")) {
+                    paletteEntries.add(compactPaletteEntry(line.substring("Palette ".length())));
+                }
+            }
+            return paletteEntries;
+        }
+
+        private static boolean isValidGrid(final List<String[]> rows) {
+            final int gridSize = rows.size();
+            return gridSize >= 3 && gridSize % 2 == 1
+                && rows.stream().allMatch(row -> row.length == gridSize + 1);
+        }
+
+        /** Draws one square-celled grid with a title and x/z labels; returns the y after the grid. */
+        private static int drawSingleGrid(final GuiGraphicsExtractor graphics, final Font font,
+                                          final List<String[]> rows, final int x, final int y,
+                                          final int width, final int cell, final String title,
+                                          final int labelColor) {
+            final int gridSize = rows.size();
+            final int radius = gridSize / 2;
+            final int labelWidth = font.width("z-" + radius) + 8;
+            final int tableWidth = labelWidth + cell * gridSize;
+            final int gridX = x + Math.max(0, (width - tableWidth) / 2);
+
+            graphics.text(font, title, x, y, labelColor);
+            int gridY = y + 9;
+            for (int col = -radius; col <= radius; col++) {
+                final String label = "x" + (col > 0 ? "+" : "") + col;
+                drawCenteredScaled(graphics, font, label, gridX + labelWidth + (col + radius) * cell,
+                    gridY, cell, 10, 0.8f, 0xFF8FC8F2);
+            }
+            gridY += 10;
+
+            for (int row = 0; row < gridSize; row++) {
+                graphics.text(font, rows.get(row)[0], gridX, gridY + (cell - 9) / 2, 0xFF8FC8F2);
+                for (int col = 0; col < gridSize; col++) {
+                    final String value = rows.get(row)[col + 1];
+                    final int cellX = gridX + labelWidth + col * cell;
+                    graphics.fill(cellX, gridY, cellX + cell - 1, gridY + cell - 1, gridColor(value));
+                    drawCenteredScaled(graphics, font, value, cellX, gridY, cell - 1, cell - 1,
+                        0.8f, 0xFFFFFFFF);
+                }
+                gridY += cell;
+            }
+            return gridY;
+        }
+
+        private static void drawPalette(final GuiGraphicsExtractor graphics, final Font font,
+                                        final List<String> paletteEntries, final String unmappedSummary,
+                                        final int x, final int y, final int width, final int bottom) {
             final int entriesPerColumn = (paletteEntries.size() + 1) / 2;
             final int columnGap = 8;
             final int columnWidth = (width - columnGap) / 2;
+            int gridY = y;
             boolean truncated = false;
             for (int row = 0; row < entriesPerColumn; row++) {
                 if (gridY + 8 > bottom) {
@@ -554,6 +640,25 @@ public final class NpcSpectatorOverlay {
                                          final int width, final int height, final int color) {
             graphics.text(font, text, x + Math.max(0, (width - font.width(text)) / 2),
                 y + Math.max(0, (height - 9) / 2), color);
+        }
+
+        /**
+         * Draws text centered in a box, scaled by {@code scale}, using the current pose matrix so
+         * small cells can hold multi-character labels. The pose is restored after drawing.
+         */
+        private static void drawCenteredScaled(final GuiGraphicsExtractor graphics, final Font font,
+                                               final String text, final int x, final int y,
+                                               final int width, final int height,
+                                               final float scale, final int color) {
+            final float textWidth = font.width(text) * scale;
+            final float textHeight = 9f * scale;
+            final float drawX = x + Math.max(0, (width - textWidth) / 2f);
+            final float drawY = y + Math.max(0, (height - textHeight) / 2f);
+            graphics.pose().pushMatrix();
+            graphics.pose().translate(drawX, drawY);
+            graphics.pose().scale(scale, scale);
+            graphics.text(font, text, 0, 0, color);
+            graphics.pose().popMatrix();
         }
 
         private static int drawSection(final GuiGraphicsExtractor graphics, final Font font, final String title,

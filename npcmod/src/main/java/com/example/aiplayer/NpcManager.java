@@ -1353,6 +1353,11 @@ public final class NpcManager {
             return;
         }
 
+        // Keep the remembered lattice in sync so the grid does not show stale surface info.
+        if (level.getServer() != null) {
+            NpcSpatialMemory.recordBlockChange(level.getServer(), mannequin, job.target);
+        }
+
         if (job.removeFromBlueprint && level.getServer() != null) {
             final NpcBlueprint blueprint = NpcBlueprint.load(level.getServer(), mannequin.getUUID());
             blueprint.removeBlock(job.target);

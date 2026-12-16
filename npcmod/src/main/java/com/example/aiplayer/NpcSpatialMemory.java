@@ -11,6 +11,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.decoration.Mannequin;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 
 /** Runtime-only, sparse memory of confirmed cells seen by each NPC's local walk grid. */
@@ -82,6 +83,40 @@ public final class NpcSpatialMemory {
             participantMap.cells.putAll(sharedCells);
             prune(participantMap, entry.getKey().blockPosition());
         }
+    }
+
+    /**
+     * Records a single block change (place/mine) so the remembered lattice does not keep stale
+     * surface info. Inspects the new state at {@code pos}: water/lava become WATER/LAVA cells, a
+     * solid block with air above becomes a SURFACE cell, any other solid becomes an OBSTACLE cell,
+     * and air removes any stale cell at that position.
+     */
+    public static void recordBlockChange(final MinecraftServer server, final Mannequin npc,
+                                         final BlockPos pos) {
+        final Level level = npc.level();
+        final NpcMap map = getMap(npc.getUUID(), level.dimension().identifier().toString());
+        final long key = pos.asLong();
+        final BlockState state = level.getBlockState(pos);
+        final long tick = server.getTickCount();
+
+        if (state.isAir()) {
+            map.cells.remove(key);
+            return;
+        }
+        final String blockId = net.minecraft.core.registries.BuiltInRegistries.BLOCK
+            .getKey(state.getBlock()).toString();
+        if (state.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) {
+            map.cells.put(key, new Cell(blockId, CellKind.LAVA, tick));
+        } else if (state.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) {
+            map.cells.put(key, new Cell(blockId, CellKind.WATER, tick));
+        } else if (state.getCollisionShape(level, pos).isEmpty()) {
+            map.cells.remove(key);
+        } else if (level.getBlockState(pos.above()).getCollisionShape(level, pos.above()).isEmpty()) {
+            map.cells.put(key, new Cell(blockId, CellKind.SURFACE, tick));
+        } else {
+            map.cells.put(key, new Cell(blockId, CellKind.OBSTACLE, tick));
+        }
+        prune(map, npc.blockPosition());
     }
 
     /** Returns the nearest cached cells within a 3D radius, for perception and the spectator. */
