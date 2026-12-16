@@ -580,36 +580,20 @@ public final class NpcSpectatorOverlay {
             graphics.text(font, trimToWidth(font, summary, width), x, currentY, 0xFF8FC8F2);
             currentY += 12;
             final int gridSize = rows.size();
-            if (gridSize == 0 || gridSize % 2 == 0
-                    || rows.stream().anyMatch(row -> row.length != gridSize + 1)) {
+            if (!isValidGrid(rows)) {
                 graphics.text(font, "No remembered grid cells available.", x, currentY, 0xFFE8E8E8);
                 return;
             }
 
+            // Render the cached lattice with the same square-cube style as the live grids so the
+            // two pages look consistent.
             final int radius = gridSize / 2;
-            final int labelWidth = font.width("z-" + radius) + 6;
-            final int cellWidth = Math.max(15, Math.min(24, (width - labelWidth) / gridSize));
-            final int cellHeight = 12;
-            final int tableWidth = labelWidth + cellWidth * gridSize;
-            final int gridX = x + Math.max(0, (width - tableWidth) / 2);
-            for (int col = 0; col < gridSize; col++) {
-                drawCentered(graphics, font, "x" + (col - radius > 0 ? "+" : "") + (col - radius),
-                    gridX + labelWidth + col * cellWidth, currentY, cellWidth, 9, 0xFF8FC8F2);
-            }
-            currentY += 10;
-            for (int row = 0; row < gridSize; row++) {
-                graphics.text(font, rows.get(row)[0], gridX, currentY + 6, 0xFF8FC8F2);
-                for (int col = 0; col < gridSize; col++) {
-                    final String cell = rows.get(row)[col + 1];
-                    final int cellX = gridX + labelWidth + col * cellWidth;
-                    final int cellY = currentY + 1;
-                    graphics.fill(cellX, cellY, cellX + cellWidth - 1, cellY + cellHeight - 1,
-                        gridColor(cell));
-                    drawCentered(graphics, font, cell, cellX, cellY + 6, cellWidth - 1,
-                        cellHeight - 1, 0xFFFFFFFF);
-                }
-                currentY += cellHeight;
-            }
+            final int labelWidth = font.width("z-" + radius) + 8;
+            final int maxCellByWidth = (width - labelWidth) / gridSize;
+            // Leave room below for the legend and the nearby-observations list.
+            final int cell = Math.max(10, Math.min(maxCellByWidth, (bottom - currentY - 60) / gridSize));
+            currentY = drawSingleGrid(graphics, font, rows, x, currentY, width, cell,
+                "REMEMBERED LATTICE (cached)", 0xFF8FC8F2);
             currentY += 4;
             graphics.text(font, "s = surface | # obstacle | ~ water | ! lava | ? unobserved",
                 x, currentY, 0xFFB7C7D8);
