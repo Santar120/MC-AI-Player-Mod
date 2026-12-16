@@ -200,6 +200,12 @@ public class NpcMob extends Mob {
         // Find the Mannequin in the level
         final net.minecraft.world.entity.Entity entity = this.level().getEntity(mannequinUuid);
         if (!(entity instanceof net.minecraft.world.entity.decoration.Mannequin mannequin)) {
+            // Diagnostic: the face is missing, so the brain moves but nothing visible follows.
+            if (this.tickCount % 100 == 0) {
+                org.slf4j.LoggerFactory.getLogger(NpcMob.class).warn(
+                    "[AI sync] Cannot find linked Mannequin {} (brain at {})",
+                    mannequinUuid, blockPosition().toShortString());
+            }
             return;
         }
         
@@ -208,6 +214,13 @@ public class NpcMob extends Mob {
         mannequin.setYRot(this.getYRot());
         mannequin.setYHeadRot(this.getYHeadRot());
         mannequin.setDeltaMovement(this.getDeltaMovement());
+
+        // Diagnostic: once per second, confirm the face is actually tracking the brain.
+        if (this.tickCount % 20 == 0) {
+            org.slf4j.LoggerFactory.getLogger(NpcMob.class).info(
+                "[AI sync] brain={} face={}",
+                blockPosition().toShortString(), mannequin.blockPosition().toShortString());
+        }
         
         // Sync pose (standing, swimming, sleeping, etc.)
         mannequin.setPose(this.getPose());
