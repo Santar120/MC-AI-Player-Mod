@@ -134,6 +134,7 @@ public final class NpcToolRegistry {
         tools.add(new GetPlanTool());
         tools.add(new AdvancePlanTool());
         tools.add(new CancelPlanTool());
+        tools.add(new SetJobTool());
         tools.add(new RunCommandTool());
     }
 
@@ -6079,6 +6080,179 @@ public final class NpcToolRegistry {
             final String goal = plan.goal;
             NpcPlan.delete(server, npc.getUUID());
             return "Cancelled plan \"" + goal + "\". Use set_plan to start a new one.";
+        }
+    }
+
+    /**
+     * set_job — schedule an autonomous job for the NPC to execute.
+     * 
+     * Jobs are the "executor" layer in the dual-layer control system:
+     * - The LLM (slow, thoughtful) sets jobs and checks results
+     * - Jobs (fast, reactive) execute the actual work on the tick thread
+     * 
+     * This allows NPCs to have goals ("mine 10 iron ore") and execute them
+     * without waiting for the LLM to micromanage each step.
+     */
+    private final class SetJobTool implements Tool {
+        @Override
+        public String name() {
+            return "set_job";
+        }
+
+        @Override
+        public String description() {
+            return "Schedule an autonomous job for the NPC to execute. The job will run on the tick thread "
+                + "without needing LLM micromanagement. Available job types: 'mine' (mine blocks of a type), "
+                + "'gather' (gather resources), 'build' (build a structure). The job will execute until complete, "
+                + "timed out, or cancelled.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject properties = new JsonObject();
+            
+            final JsonObject jobType = new JsonObject();
+            jobType.addProperty("type", "string");
+            jobType.addProperty("description", "The type of job: 'mine', 'gather', or 'build'.");
+            final JsonArray jobTypes = new JsonArray();
+            jobTypes.add("mine");
+            jobTypes.add("gather");
+            jobTypes.add("build");
+            jobType.add("enum", jobTypes);
+            properties.add("job_type", jobType);
+            
+            final JsonObject targetBlock = new JsonObject();
+            targetBlock.addProperty("type", "string");
+            targetBlock.addProperty("description", "For 'mine' jobs: the block type to mine (e.g. 'minecraft:iron_ore').");
+            properties.add("target_block", targetBlock);
+            
+            final JsonObject count = new JsonObject();
+            count.addProperty("type", "integer");
+            count.addProperty("description", "For 'mine' jobs: how many blocks to mine (default 10).");
+            count.addProperty("default", 10);
+            properties.add("count", count);
+            
+            final JsonObject x = new JsonObject();
+            x.addProperty("type", "integer");
+            x.addProperty("description", "For 'mine' jobs: the X coordinate of the mining center (optional, defaults to current position).");
+            properties.add("x", x);
+            
+            final JsonObject y = new JsonObject();
+            y.addProperty("type", "integer");
+            y.addProperty("description", "For 'mine' jobs: the Y coordinate of the mining center (optional, defaults to current position).");
+            properties.add("y", y);
+            
+            final JsonObject z = new JsonObject();
+            z.addProperty("type", "integer");
+            z.addProperty("description", "For 'mine' jobs: the Z coordinate of the mining center (optional, defaults to current position).");
+            properties.add("z", z);
+            
+            final JsonObject radius = new JsonObject();
+            radius.addProperty("type", "integer");
+            radius.addProperty("description", "For 'mine' jobs: the radius to search for blocks (default 16).");
+            radius.addProperty("default", 16);
+            properties.add("radius", radius);
+            
+            final JsonObject maxTicks = new JsonObject();
+            maxTicks.addProperty("type", "integer");
+            maxTicks.addProperty("description", "Maximum ticks the job can run before timing out (default 1200 = 1 minute).");
+            maxTicks.addProperty("default", 1200);
+            properties.add("max_ticks", maxTicks);
+            
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("job_type");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String jobType = arguments.has("job_type") ? arguments.get("job_type").getAsString() : "";
+            
+            // Find the NpcMob (brain) for this NPC
+            final NpcMob brain = findNpcMob();
+            if (brain == null) {
+                return "Error: Could not find the NPC's brain entity (NpcMob).";
+            }
+            
+            final NpcJobManager jobManager = brain.getJobManager();
+            if (jobManager == null) {
+                return "Error: NPC's job manager is not initialized.";
+            }
+            
+            switch (jobType) {
+                case "mine": {
+                    final String targetBlockId = arguments.has("target_block") 
+                        ? arguments.get("target_block").getAsString() 
+                        : "minecraft:stone";
+                    final int count = arguments.has("count") 
+                        ? arguments.get("count").getAsInt() 
+                        : 10;
+                    final int radius = arguments.has("radius") 
+                        ? arguments.get("radius").getAsInt() 
+                        : 16;
+                    final int maxTicks = arguments.has("max_ticks") 
+                        ? arguments.get("max_ticks").getAsInt() 
+                        : 1200;
+                    
+                    final net.minecraft.core.BlockPos center;
+                    if (arguments.has("x") && arguments.has("y") && arguments.has("z")) {
+                        center = new net.minecraft.core.BlockPos(
+                            arguments.get("x").getAsInt(),
+                            arguments.get("y").getAsInt(),
+                            arguments.get("z").getAsInt()
+                        );
+                    } else {
+                        center = npc.blockPosition();
+                    }
+                    
+                    final String jobId = "mine_" + System.currentTimeMillis();
+                    final MiningJob job = new MiningJob(jobId, targetBlockId, count, center, radius, maxTicks);
+                    jobManager.addJob(job);
+                    
+                    return "Scheduled mining job: mine " + count + "x " + targetBlockId + " near " 
+                        + center.toShortString() + " (radius " + radius + ", max " + maxTicks + " ticks). "
+                        + "Job ID: " + jobId;
+                }
+                
+                case "gather": {
+                    // Placeholder for gather job
+                    return "Gather jobs are not yet implemented. Use 'mine' jobs for now.";
+                }
+                
+                case "build": {
+                    // Placeholder for build job
+                    return "Build jobs are not yet implemented. Use 'mine' jobs for now.";
+                }
+                
+                default:
+                    return "Unknown job type: " + jobType + ". Valid types are: mine, gather, build.";
+            }
+        }
+        
+        private NpcMob findNpcMob() {
+            // Find the NpcMob linked to this Mannequin
+            final net.minecraft.world.entity.EntityType<NpcMob> npcMobType = 
+                (net.minecraft.world.entity.EntityType<NpcMob>) net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE
+                    .getValue(net.minecraft.resources.Identifier.tryParse("aiplayer:npc_mob"));
+            if (npcMobType == null) {
+                return null;
+            }
+            
+            // Search all levels for the NpcMob
+            for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
+                for (final net.minecraft.world.entity.Entity entity : level.getAllEntities()) {
+                    if (entity instanceof NpcMob mob) {
+                        if (mob.getLinkedMannequinUuid() != null && mob.getLinkedMannequinUuid().equals(npc.getUUID())) {
+                            return mob;
+                        }
+                    }
+                }
+            }
+            return null;
         }
     }
 

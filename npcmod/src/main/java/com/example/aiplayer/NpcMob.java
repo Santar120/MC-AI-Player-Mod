@@ -25,10 +25,14 @@ public class NpcMob extends Mob {
     // The UUID of the linked Mannequin (the "face" that the player sees)
     private java.util.UUID linkedMannequinUuid;
     
+    // The job manager for autonomous job execution
+    private NpcJobManager jobManager;
+    
     public NpcMob(final EntityType<? extends Mob> type, final Level level) {
         super(type, level);
         // This entity is invisible — the Mannequin is what the player sees
         this.setInvisible(true);
+        this.jobManager = new NpcJobManager(this.getUUID());
     }
     
     /**
@@ -101,8 +105,20 @@ public class NpcMob extends Mob {
     public void tick() {
         super.tick();
         
+        // Execute jobs autonomously (fast, reactive layer)
+        if (jobManager != null) {
+            jobManager.tick(this, this.level());
+        }
+        
         // Sync position to the linked Mannequin every tick
         syncToMannequin();
+    }
+    
+    /**
+     * Gets the job manager for this NPC.
+     */
+    public NpcJobManager getJobManager() {
+        return jobManager;
     }
     
     /**
