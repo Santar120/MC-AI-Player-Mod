@@ -13,7 +13,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * The NPC's "sleep" (compaction) system, ported from the Daily app's compaction pipeline. When an
+ * The NPC's "sleep" (compaction) system. When an
  * NPC's context window fills past its sleep threshold, it "sleeps": the live session is compressed
  * into a single continuity summary (so the NPC can keep going with a small context), and a REM-style
  * memory-verification pass runs over its durable memories (merging exact duplicates and archiving
@@ -25,7 +25,7 @@ import org.slf4j.LoggerFactory;
 public final class NpcCompaction {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcCompaction.class);
 
-    /** Recent session messages kept verbatim after a compaction (Daily's keepRecentTurns). */
+    /** Recent session messages kept verbatim after a compaction. */
     private static final int KEEP_RECENT_MESSAGES = 10;
 
     /** Stale-memory cutoff: unpinned, weight below this, and older than this many days get archived. */
@@ -145,7 +145,7 @@ public final class NpcCompaction {
     /**
      * The compaction pass: builds a wire from the live session plus the compaction instruction, lets
      * the model call the memory tools and {@code write_summary}, then archives the compacted messages
-     * and stores the new continuity summary. Mirrors Daily's compactionPrompt.
+     * and stores the new continuity summary.
      */
     private String runCompactionPass() {
         final List<NpcSession> session = NpcSession.load(server, npc.getUUID());
@@ -308,8 +308,8 @@ public final class NpcCompaction {
 
     /**
      * The REM memory-verification pass: a mechanical defrag over the NPC's durable memories. Merges
-     * exact duplicates (keeping the strongest copy) and archives stale, low-weight memories. Mirrors
-     * Daily's tidy_memories. The judgment calls (near-duplicates, contradictions) are left to the
+     * exact duplicates (keeping the strongest copy) and archives stale, low-weight memories. The
+     * judgment calls (near-duplicates, contradictions) are left to the
      * agent during normal operation; this is the deterministic cleanup that runs on sleep.
      */
     private String runMemoryVerificationPass() {
@@ -366,7 +366,7 @@ public final class NpcCompaction {
             + remaining + " memories active.";
     }
 
-    /** Case/whitespace-insensitive text key for duplicate detection (Daily's normalizeMemoryText). */
+    /** Case/whitespace-insensitive text key for duplicate detection. */
     private static String normalize(final String text) {
         return text.toLowerCase().replaceAll("\\s+", " ").trim();
     }

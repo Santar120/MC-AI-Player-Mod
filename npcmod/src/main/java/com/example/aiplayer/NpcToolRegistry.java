@@ -15,9 +15,9 @@ import net.minecraft.world.entity.decoration.Mannequin;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * The NPC's tool registry: the capabilities the LLM can call during an autonomous turn. Ported from
- * the Daily app's ToolRegistry + AgentTool. Each tool has a name, description, JSON-schema
- * parameters, and an execute method that returns a compact result string.
+ * The NPC's tool registry: the capabilities the LLM can call during an autonomous turn. Each tool
+ * has a name, description, JSON-schema parameters, and an execute method that returns a compact
+ * result string.
  *
  * <p>Tools are added incrementally; this first set covers memory, chat, and perception.</p>
  */

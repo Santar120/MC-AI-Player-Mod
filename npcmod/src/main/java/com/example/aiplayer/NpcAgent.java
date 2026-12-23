@@ -13,8 +13,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * The NPC's autonomy engine: builds the conversation wire, calls the LLM, executes any tool calls
- * it requests, and loops until the model stops asking for tools. Ported from the Daily app's
- * AgentEngine (non-streaming variant).
+ * it requests, and loops until the model stops asking for tools (non-streaming variant).
  *
  * <p>Runs off the server tick thread (called from {@code Util.backgroundExecutor()}) so LLM latency
  * never lags the game.</p>
@@ -27,8 +26,8 @@ public final class NpcAgent {
 
     /**
      * The context window detected from the LLM server (tokens), 0 = not yet detected. Learned once
-     * per server session via {@link #detectContextWindowAsync}, mirroring the Daily app's
-     * fetchServerInfo (the slot's active n_ctx, not the model max).
+     * per server session via {@link #detectContextWindowAsync} (the slot's active n_ctx, not the
+     * model max).
      */
     private static final java.util.concurrent.atomic.AtomicInteger DETECTED_CONTEXT_WINDOW =
         new java.util.concurrent.atomic.AtomicInteger(0);
@@ -949,8 +948,8 @@ public final class NpcAgent {
     /**
      * Computes the NPC's context usage in detail: [usedTokens, windowTokens, percentage]. The window
      * is, in priority order: the manual contextWindow config override, the window detected from the
-     * LLM server (the slot's real active n_ctx), or the 8192-token fallback (Daily's
-     * fallbackContextWindow). When parallel_llm is set higher than 1, the effective window is divided
+     * LLM server (the slot's real active n_ctx), or the 8192-token fallback. When parallel_llm is
+     * set higher than 1, the effective window is divided
      * among the running NPCs (e.g. 4 parallel = each gets 1/4 of the window), so the sleep gate
      * triggers sooner. Used for the debug-tick display and the sleep gate.
      */
@@ -984,7 +983,7 @@ public final class NpcAgent {
             // Fall back to the full window if the config can't be read.
         }
         if (windowTokens == 0) {
-            windowTokens = 8192; // Daily's fallbackContextWindow, until detection lands.
+            windowTokens = 8192; // Fallback context window, until detection lands.
         }
         final int usedTokens = Math.max(1, requestChars / 4 + outputReserveTokens);
         final int percentage = Math.min(100, (usedTokens * 100) / windowTokens);

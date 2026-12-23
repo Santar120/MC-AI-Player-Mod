@@ -14,9 +14,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Minimal OpenAI-compatible Chat Completions client (non-streaming), ported from the Daily
- * app's OpenAICompatClient. Works with any server exposing /chat/completions + /models: Ollama,
- * LM Studio, llama.cpp server, OpenAI, OpenRouter, ...
+ * Minimal OpenAI-compatible Chat Completions client (non-streaming). Works with any server
+ * exposing /chat/completions + /models: Ollama, LM Studio, llama.cpp server, OpenAI, OpenRouter, ...
  *
  * <p>Uses Java's built-in {@link HttpClient} (no extra dependencies) and Gson for JSON.</p>
  */
@@ -157,8 +156,8 @@ public final class LlmClient {
     }
 
     /**
-     * Queries the server for the model's REAL context window (in tokens), mirroring the Daily app's
-     * fetchServerInfo: first the native llama.cpp endpoints at the server root (/slots n_ctx — what
+     * Queries the server for the model's REAL context window (in tokens): first the native
+     * llama.cpp endpoints at the server root (/slots n_ctx — what
      * the running slot actually allocated, then /props default_generation_settings.n_ctx), then the
      * OpenAI-compatible /models context_length. The compaction gate must key off the ACTIVE window,
      * never the model max (a GPU-bound router can allocate far less than the model supports).

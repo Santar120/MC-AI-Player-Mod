@@ -198,6 +198,5 @@ derivative work you distribute must also be open-sourced under the same license.
 
 ## Acknowledgements
 
-- The autonomy/compaction design is inspired by the "Daily" reference app's agent engine.
 - Built on [Minecraft Forge](https://github.com/MinecraftForge/MinecraftForge) and
   [ForgeGradle](https://github.com/FabricMC/ForgeGradle).

@@ -25,9 +25,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * One persisted session message: a user turn (a player spoke to the NPC), an assistant turn (the
- * NPC spoke), a tool activity row, or a system/summary row. Ported from the Daily app's
- * ChatMessage model. Stored as JSONL (one JSON object per line) in the NPC's folder
- * ({@code AI-player/<uuid>/session.jsonl}).
+ * NPC spoke), a tool activity row, or a system/summary row. Stored as JSONL (one JSON object
+ * per line) in the NPC's folder ({@code AI-player/<uuid>/session.jsonl}).
  */
 public final class NpcSession {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcSession.class);

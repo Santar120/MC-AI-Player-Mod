@@ -21,7 +21,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * One durable memory an NPC carries across compactions: a fact, preference, episode, or highlight.
- * Ported from the Daily app's Memory model. Memories are stored as JSONL (one memory per line) in
+ * Memories are stored as JSONL (one memory per line) in
  * the NPC's folder ({@code AI-player/<uuid>/memories.json}) — crash-safe: an interrupted write only
  * loses the incomplete trailing line, not the whole file. Legacy JSON-array files are still read.
  */

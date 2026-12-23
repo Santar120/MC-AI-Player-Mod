@@ -1216,7 +1216,7 @@ public final class NpcManager {
             configSynced = true;
             AIPlayerConfig.syncToRuntime(event.server());
             // Once per server session, detect the LLM server's real context window (the slot's
-            // active n_ctx, like the Daily app does) so the debug display and sleep gate measure
+            // active n_ctx) so the debug display and sleep gate measure
             // against the actual limit instead of the 8192 fallback. No-op if already attempted.
             NpcAgent.detectContextWindowAsync(event.server());
         }
