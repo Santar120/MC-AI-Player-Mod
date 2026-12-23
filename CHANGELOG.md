@@ -20,6 +20,10 @@ behavior and quality-of-life improvements developed through iterative in-game te
 - **Auto-equip armor:** the NPC automatically wears armor pieces from its inventory
   (identified by helmet/chestplate/leggings/boots), so it has protection without the
   LLM having to remember to equip it.
+- **Autonomous fishing:** `fish` now casts repeatedly (default 8, configurable) and stops
+  as soon as it catches something — one call can land a meal. Each cast has a ~2% chance
+  of failing (catching nothing) for realism. Catches vary (cod/salmon/tropical fish/
+  pufferfish). Re-runnable.
 - **A/B/C cognitive architecture:**
   - **B — Reconciler (`NpcReconciler`):** a mechanical post-action reconciler that diffs the
     world state after each action, flags memorable events (landmarks, resources, hazards,

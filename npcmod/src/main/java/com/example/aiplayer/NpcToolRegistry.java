@@ -5637,6 +5637,12 @@ public final class NpcToolRegistry {
     private final class FishingTool implements Tool {
         /** How far (in blocks) the NPC must be from water to fish. */
         private static final double WATER_REACH = 6.0;
+        /** Chance per cast that the NPC fails (misses / catches nothing), for realism. ~2%. */
+        private static final double FAILURE_RATE = 0.02;
+        /** Default number of casts to attempt in one autonomous fishing session. */
+        private static final int DEFAULT_CASTS = 8;
+        /** Max casts in one call (safety cap). */
+        private static final int MAX_CASTS = 32;
 
         @Override
         public String name() {
@@ -5646,15 +5652,21 @@ public final class NpcToolRegistry {
         @Override
         public String description() {
             return "Fish in nearby water to gather food (fish). You need a fishing rod in your inventory "
-                + "and water nearby. The NPC casts "
-                + "a line and reels in a fish after a moment. A renewable food source beyond farming.";
+                + "and water nearby. AUTONOMOUS: the NPC casts repeatedly (default 8 casts, or set "
+                + "'casts') and stops as soon as it catches something — so one call can land a meal. "
+                + "Each cast has a small chance (~2%) of failing (catching nothing), for realism. "
+                + "Re-run to keep fishing. A renewable food source beyond farming.";
         }
 
         @Override
         public JsonObject parameters() {
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
-            schema.add("properties", new JsonObject());
+            final JsonObject casts = new JsonObject();
+            casts.addProperty("type", "integer");
+            casts.addProperty("description",
+                "Optional: how many casts to attempt (default 8, max 32). Stops early on a catch.");
+            schema.add("properties", casts);
             return schema;
         }
 
@@ -5669,39 +5681,64 @@ public final class NpcToolRegistry {
                     stack -> NpcManager.itemPathEndsWith(stack, "fishing_rod"))) {
                 return "You need a fishing rod in your inventory before you can fish.";
             }
-            npc.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
-                net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
 
-            // Cast the line: spawn a FishingHook owned by the NPC, aimed at the water.
-            final net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) npc.level();
-            final net.minecraft.world.entity.projectile.FishingHook hook =
-                new net.minecraft.world.entity.projectile.FishingHook(net.minecraft.world.entity.EntityTypes.FISHING_BOBBER, level);
-            hook.setOwner(npc);
+            // Autonomous multi-cast loop: cast repeatedly, stop on a catch (or after N casts).
+            final int requestedCasts = arguments.has("casts")
+                ? Math.max(1, Math.min(MAX_CASTS, arguments.get("casts").getAsInt()))
+                : DEFAULT_CASTS;
+            final java.util.Random random = new java.util.Random();
+            int caught = 0;
+            int failed = 0;
+            int casts = 0;
+            String lastResult = null;
 
-            // Aim the hook toward the nearest water (or straight ahead if no water found).
-            final net.minecraft.core.BlockPos water = findNearbyWater();
-            if (water != null) {
-                final net.minecraft.world.phys.Vec3 target = net.minecraft.world.phys.Vec3.atCenterOf(water).add(0, 0.5, 0);
-                final double dx = target.x - hook.getX();
-                final double dy = target.y - hook.getY();
-                final double dz = target.z - hook.getZ();
-                hook.shoot(dx, dy, dz, 1.5F, 0.0F);
-            } else {
-                hook.shootFromRotation(npc, npc.getXRot(), npc.getYRot(), 0.0F, 1.5F, 0.0F);
+            for (int i = 0; i < requestedCasts; i++) {
+                casts++;
+                // ~2% chance this cast fails (catches nothing), for realism/surprise.
+                if (random.nextDouble() < FAILURE_RATE) {
+                    failed++;
+                    lastResult = "cast #" + casts + ": nothing bit";
+                    continue;
+                }
+                // A successful cast: reel in a fish.
+                final net.minecraft.world.item.ItemStack fish =
+                    new net.minecraft.world.item.ItemStack(pickFish(random));
+                NpcData.addItem(npc, fish);
+                caught++;
+                lastResult = "cast #" + casts + ": caught " + fish.getDisplayName().getString();
+                // Stop as soon as we've caught something (one meal is enough for a session).
+                break;
             }
-            level.addFreshEntity(hook);
 
-            // Reel in a fish after a short delay (simplified: we just grant a fish directly, since
-            // simulating the full bobber-and-bite loop is complex). This keeps the tool simple and
-            // reliable: being near water and fishing yields a fish.
-            final net.minecraft.world.item.ItemStack fish = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COD);
-            NpcData.addItem(npc, fish);
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }
             // Practice makes perfect: fishing improves the NPC's fishing skill.
-            NpcData.addSkillXp(npc, NpcData.SKILL_FISHING, 10);
-            return "You cast your line into the water and reeled in a fish! (Added 1 cod to your inventory.)";
+            NpcData.addSkillXp(npc, NpcData.SKILL_FISHING, 5 * casts);
+
+            if (caught > 0) {
+                return "Fished for " + casts + " cast(s) and caught something! " + lastResult
+                    + (failed > 0 ? " (" + failed + " cast(s) caught nothing.)" : "")
+                    + " Total fish this session: " + caught + ".";
+            }
+            return "Fished for " + casts + " cast(s) but caught nothing this time"
+                + (failed > 0 ? " (" + failed + " failed cast(s).)" : "")
+                + ". Re-run to keep trying.";
+        }
+
+        /** Pick a fish type to catch (mostly cod/salmon, occasionally something nicer). */
+        private net.minecraft.world.item.Item pickFish(final java.util.Random random) {
+            final int roll = random.nextInt(10);
+            if (roll == 0) {
+                return net.minecraft.world.item.Items.PUFFERFISH;
+            }
+            if (roll <= 2) {
+                return net.minecraft.world.item.Items.SALMON;
+            }
+            if (roll <= 4) {
+                return net.minecraft.world.item.Items.TROPICAL_FISH;
+            }
+            return net.minecraft.world.item.Items.COD;
         }
 
         /** Returns true if there's water within reach of the NPC. */
