@@ -11,6 +11,15 @@ behavior and quality-of-life improvements developed through iterative in-game te
 
 ### Added
 
+- **Damage-scaled self-defense:** the NPC responds to attacks proportionally —
+  - **Mobs & declared enemies:** always fights back.
+  - **Players, light hit (a "love tap", ≤2 hearts):** de-escalates — flees and says it
+    was (maybe) an accident. If hit again, automatically re-engages and fights back.
+  - **Players, heavy hit (a "sword stab", >2 hearts):** fights back immediately.
+  - Combat state resets after a lull so fresh encounters start clean.
+- **Auto-equip armor:** the NPC automatically wears armor pieces from its inventory
+  (identified by helmet/chestplate/leggings/boots), so it has protection without the
+  LLM having to remember to equip it.
 - **A/B/C cognitive architecture:**
   - **B — Reconciler (`NpcReconciler`):** a mechanical post-action reconciler that diffs the
     world state after each action, flags memorable events (landmarks, resources, hazards,

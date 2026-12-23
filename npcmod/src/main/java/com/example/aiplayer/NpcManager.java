@@ -93,6 +93,16 @@ public final class NpcManager {
         /** NPC state snapshot taken when the current plan step began, used to verify the step's outcome. */
         public NpcReconciler.Snapshot planStepSnapshot;
 
+        // ---- Combat / self-defense ----
+        /** Health the NPC had before the most recent hit, used to measure how hard it was hit. */
+        public float lastKnownHealth = -1.0F;
+        /** Whether the NPC has already de-escalated from the current attacker (said "sorry, accident?"). */
+        public boolean deEscalated = false;
+        /** Whether the NPC has decided to fight back (re-engaged) against the current attacker. */
+        public boolean engagedInCombat = false;
+        /** Ticks since the NPC was last hit, used to reset combat state after a lull. */
+        public int ticksSinceLastHit = Integer.MAX_VALUE;
+
         // ---- Relationships / following ----
         /** The player UUID this NPC is following (set by the follow behavior or a friend relationship). */
         public UUID followTarget;
@@ -1015,6 +1025,54 @@ public final class NpcManager {
      * Moves one matching item from the NPC's custom inventory into its main hand. If the hand is
      * occupied, that item is returned to the freed inventory slot (or another empty slot) first.
      */
+    /**
+     * Auto-equip armor: if the NPC is missing armor in a slot but has armor in its inventory, put a
+     * piece on. Runs periodically so the NPC wears protection without the LLM having to remember to
+     * equip it. Only equips if the slot is empty (doesn't replace worn armor). Armor is identified by
+     * registry-id name (helmet/chestplate/leggings/boots), which is version-agnostic.
+     */
+    public static void autoEquipArmor(final Mannequin mannequin) {
+        boolean changed = false;
+        for (int i = 0; i < NpcData.INVENTORY_SIZE; i++) {
+            final ItemStack stack = NpcData.getItem(mannequin, i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+            final String path = net.minecraft.core.registries.BuiltInRegistries.ITEM
+                .getKey(stack.getItem()).getPath();
+            final net.minecraft.world.entity.EquipmentSlot slot = armorSlotForPath(path);
+            if (slot == null || !mannequin.getItemBySlot(slot).isEmpty()) {
+                continue; // not armor, or already wearing something in that slot
+            }
+            // Equip this armor piece into its slot.
+            mannequin.setItemSlot(slot, stack.copyWithCount(1));
+            final ItemStack remaining = stack.copy();
+            remaining.shrink(1);
+            NpcData.setItem(mannequin, i, remaining.isEmpty() ? ItemStack.EMPTY : remaining);
+            changed = true;
+        }
+        if (changed && mannequin.level().getServer() != null) {
+            NpcFileStorage.save(mannequin.level().getServer(), mannequin);
+        }
+    }
+
+    /** Maps an item registry path to its armor slot, or null if it isn't armor. */
+    private static net.minecraft.world.entity.EquipmentSlot armorSlotForPath(final String path) {
+        if (path.endsWith("_helmet") || path.endsWith("_head")) {
+            return net.minecraft.world.entity.EquipmentSlot.HEAD;
+        }
+        if (path.endsWith("_chestplate") || path.endsWith("_elytra")) {
+            return net.minecraft.world.entity.EquipmentSlot.CHEST;
+        }
+        if (path.endsWith("_leggings")) {
+            return net.minecraft.world.entity.EquipmentSlot.LEGS;
+        }
+        if (path.endsWith("_boots")) {
+            return net.minecraft.world.entity.EquipmentSlot.FEET;
+        }
+        return null;
+    }
+
     public static boolean equipActionItem(final Mannequin mannequin,
                                           final java.util.function.Predicate<ItemStack> matches) {
         final ItemStack held = mannequin.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND);
@@ -1264,6 +1322,10 @@ public final class NpcManager {
                 // Relationships: follow friends, and defend against enemies/attacks. Always runs —
                 // defending yourself works in water too.
                 tickRelationships(mannequin, state, level);
+                // Auto-equip armor periodically (every ~5s) so the NPC wears protection it has.
+                if (state.tick % 100 == 0) {
+                    autoEquipArmor(mannequin);
+                }
                 // DISABLED: Old hand-rolled movement system.
                 // Movement is now handled by NpcMob's built-in PathNavigation, MoveControl,
                 // and JumpControl. The brain entity syncs position to the Mannequin every tick.
@@ -2281,24 +2343,13 @@ public final class NpcManager {
      * "social" half of coming alive — the NPC forms attachments and protects them.
      */
     private static void tickRelationships(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
-        // Self-protection: if the NPC is being attacked by a player it considers an enemy, hit back.
+        // Damage-scaled self-defense: measure how hard the NPC was hit and respond proportionally.
+        updateCombatState(mannequin, state);
+        // Self-protection: respond to the current attacker based on combat state.
         if (state.tick % 20 == 0) {
             final net.minecraft.world.entity.LivingEntity attacker = findAttacker(mannequin);
             if (attacker != null) {
-                final String attackerName = attacker.getName().getString();
-                if (NpcData.getRelationship(mannequin, attackerName).equals(NpcData.RELATION_ENEMY)) {
-                    // Defend: attack the enemy.
-                    equipActionItem(mannequin, stack ->
-                        itemPathEndsWith(stack, "_sword")
-                            || itemPathEndsWith(stack, "_axe")
-                            || itemPathEndsWith(stack, "trident")
-                            || itemPathEndsWith(stack, "mace"));
-                    mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
-                        net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
-                    attacker.hurt(mannequin.damageSources().mobAttack(mannequin), 4.0F);
-                    attacker.knockback(0.4, mannequin.getX() - attacker.getX(), mannequin.getZ() - attacker.getZ(),
-                        mannequin.damageSources().mobAttack(mannequin), 4.0F, false);
-                }
+                respondToAttacker(mannequin, state, level, attacker);
             }
         }
 
@@ -2307,6 +2358,112 @@ public final class NpcManager {
         if (state.tick % 40 == 0) {
             helpNearbyFriendInTrouble(mannequin, level);
         }
+    }
+
+    /**
+     * Tracks how hard the NPC was hit by comparing health before/after, and resets combat state
+     * after a lull (no recent hits). This feeds the damage-scaled response in {@link #respondToAttacker}.
+     */
+    private static void updateCombatState(final Mannequin mannequin, final NpcState state) {
+        final float health = mannequin.getHealth();
+        // Detect a new hit: health dropped since we last checked.
+        if (state.lastKnownHealth >= 0 && health < state.lastKnownHealth - 0.01F) {
+            state.ticksSinceLastHit = 0;
+        } else {
+            state.ticksSinceLastHit++;
+        }
+        state.lastKnownHealth = health;
+        // After a lull (no hits for a while), reset combat state so a fresh encounter starts clean.
+        if (state.ticksSinceLastHit > 200) {
+            state.deEscalated = false;
+            state.engagedInCombat = false;
+        }
+    }
+
+    /**
+     * Damage-scaled self-defense response:
+     * - MOBS: always fight back (no de-escalation vs monsters).
+     * - PLAYERS, light hit (a "love tap", ~2 hearts or less): de-escalate — flee + say it was an
+     *   accident. If hit again, automatically re-engage (fight back).
+     * - PLAYERS, heavy hit (a "sword stab", >2 hearts): fight back immediately.
+     * Enemies (relationship-based) always get fought back regardless.
+     */
+    private static void respondToAttacker(final Mannequin mannequin, final NpcState state,
+                                          final ServerLevel level,
+                                          final net.minecraft.world.entity.LivingEntity attacker) {
+        final boolean isMob = attacker instanceof net.minecraft.world.entity.monster.Monster;
+        final String attackerName = attacker.getName().getString();
+        final boolean isEnemy = NpcData.getRelationship(mannequin, attackerName)
+            .equals(NpcData.RELATION_ENEMY);
+
+        // Mobs and declared enemies: always fight back.
+        if (isMob || isEnemy) {
+            state.engagedInCombat = true;
+            fightBack(mannequin, attacker);
+            return;
+        }
+
+        // A player attacker: scale the response to how hard it was hit.
+        final float damageTaken = state.lastKnownHealth >= 0
+            ? Math.max(0, state.lastKnownHealth - mannequin.getHealth())
+            : 0;
+        // "Heavy" = more than ~2 hearts (4 damage points). Light = a love tap.
+        final boolean heavyHit = damageTaken > 4.0F;
+
+        if (heavyHit || state.engagedInCombat || state.deEscalated) {
+            // Heavy hit, OR already re-engaged, OR already de-escalated once and hit again → fight back.
+            state.engagedInCombat = true;
+            fightBack(mannequin, attacker);
+        } else if (!state.deEscalated) {
+            // Light hit, first time: de-escalate — flee and apologize.
+            state.deEscalated = true;
+            deEscalateFromPlayer(mannequin, state, level, attacker);
+        }
+    }
+
+    /** Fight back: equip a weapon, swing, and hit the attacker. */
+    private static void fightBack(final Mannequin mannequin, final net.minecraft.world.entity.LivingEntity attacker) {
+        equipActionItem(mannequin, stack ->
+            itemPathEndsWith(stack, "_sword")
+                || itemPathEndsWith(stack, "_axe")
+                || itemPathEndsWith(stack, "trident")
+                || itemPathEndsWith(stack, "mace"));
+        mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+            net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+        attacker.hurt(mannequin.damageSources().mobAttack(mannequin), 4.0F);
+        attacker.knockback(0.4, mannequin.getX() - attacker.getX(), mannequin.getZ() - attacker.getZ(),
+            mannequin.damageSources().mobAttack(mannequin), 4.0F, false);
+    }
+
+    /**
+     * De-escalate from a player attacker: flee to a safe distance and say it was (maybe) an accident.
+     * If the player hits again, the NPC will re-engage and fight back.
+     */
+    private static void deEscalateFromPlayer(final Mannequin mannequin, final NpcState state,
+                                             final ServerLevel level,
+                                             final net.minecraft.world.entity.LivingEntity attacker) {
+        // Flee: pathfind away from the attacker.
+        final NpcMob brain = findLinkedBrain(level, mannequin.getUUID());
+        if (brain != null) {
+            final double awayX = mannequin.getX() + (mannequin.getX() - attacker.getX()) * 4.0;
+            final double awayZ = mannequin.getZ() + (mannequin.getZ() - attacker.getZ()) * 4.0;
+            brain.getNavigation().moveTo(awayX, mannequin.getY(), awayZ, 1.2);
+        }
+        // Say it was an accident (de-escalation).
+        final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : "NPC";
+        com.example.aiplayer.network.NpcSpeechPacket.sendToTrackers(mannequin,
+            "Hey! Was that an accident? I don't want to fight — I'll just go over here.");
+        final MinecraftServer server = level.getServer();
+        if (server != null) {
+            NpcSession.append(server, mannequin.getUUID(), new NpcSession(NpcSession.ROLE_SYSTEM,
+                "[COMBAT] " + attacker.getName().getString() + " hit you (lightly). You chose to de-escalate "
+                + "and move away. If they hit you again, you may fight back."));
+        }
+        LOGGER.info("NPC {} de-escalated from a light hit by {}", npcName, attackerName(mannequin, attacker));
+    }
+
+    private static String attackerName(final Mannequin mannequin, final net.minecraft.world.entity.LivingEntity attacker) {
+        return attacker.getName().getString();
     }
 
     /**
