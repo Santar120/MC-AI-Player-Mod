@@ -11,7 +11,7 @@ plugins {
 //     MAJOR = big/breaking changes (new MC version, config format change)
 //     MINOR = new features, backwards-compatible (e.g. the default-spawn page)
 //     PATCH = bug fixes and small tweaks
-version = '1.0.0'
+version = '1.1.0'
 group = 'com.example.aiplayer'
 
 // Mojang ships Java 25 to end users in 26.1+, so this mod targets Java 25.
