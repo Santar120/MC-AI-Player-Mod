@@ -68,6 +68,46 @@ better prompts, documentation, and performance improvements.
 - Comment *why*, not *what* — the codebase favors explaining design decisions.
 - Keep new tools' descriptions clear; the LLM reads them to decide when to use a tool.
 
+## Commit & versioning conventions
+
+To keep the history readable and releases consistent, follow these conventions:
+
+### Commit messages
+
+- Use a short imperative summary line (≤ ~72 chars), e.g. `Fix drift bug: stop navigation during actions`.
+- For larger changes, add a blank line then a bullet-point body explaining *what* and *why*.
+- Group related work into one coherent commit rather than many tiny "wip" commits.
+- If an AI assistant helped, it's fine — but understand and have tested what you're committing.
+  Add the `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` trailer when an
+  AI assistant contributed.
+
+### Versioning (Semantic Versioning)
+
+The version lives in **one place**: `npcmod/build.gradle` (`version = 'X.Y.Z'`). It is injected
+into the jar's `mods.toml` at build time — never edit the version in `mods.toml` by hand.
+
+- **MAJOR** (X.0.0) — breaking changes (new MC version, config format changes, removed tools).
+- **MINOR** (0.Y.0) — new features/tools/behavior that are backward-compatible (e.g. the A/B/C
+  architecture, tiered shelters).
+- **PATCH** (0.0.Z) — bug fixes and small tweaks.
+
+### Releases
+
+1. Bump `version` in `build.gradle`.
+2. Update `CHANGELOG.md` — add a new `## [X.Y.Z] - YYYY-MM-DD` section with Added / Changed / Fixed.
+3. Build (`./gradlew jar`), then create and push a tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+4. Create a GitHub Release for that tag, using the CHANGELOG section as the release notes
+   (`gh release create vX.Y.Z --title "vX.Y.Z — <summary>" --notes-file CHANGELOG.md`).
+5. Deploy the new jar to the test mods folder (remove the old version jar to avoid conflicts).
+
+### Keeping docs in sync
+
+When a change affects user-facing behavior, update the relevant docs in the same change:
+- `README.md` — features / "how it works"
+- `docs/ARCHITECTURE.md` — system design
+- `docs/ABC-ARCHITECTURE-PLAN.md` — the A/B/C design log (living map)
+- `CHANGELOG.md` — every notable change
+
 ## Reporting bugs
 
 Open an issue with:
