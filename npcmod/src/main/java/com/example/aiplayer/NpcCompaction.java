@@ -55,10 +55,38 @@ public final class NpcCompaction {
         final String summaryResult = runCompactionPass();
         final String tidyResult = runMemoryVerificationPass();
         final String dreamResult = runDreamPass();
+        // C (the consolidator): compress the girthy action book (B's accumulated flags) into a thin
+        // distilled summary. Runs as part of sleep; checks its own threshold internally, so it's a
+        // no-op when there isn't enough material yet.
+        final String consolidateResult = runConsolidationPass();
         final StringBuilder report = new StringBuilder();
-        report.append("Slept. ").append(summaryResult).append(" ").append(tidyResult).append(" ").append(dreamResult);
+        report.append("Slept. ").append(summaryResult).append(" ").append(tidyResult).append(" ")
+            .append(dreamResult).append(" ").append(consolidateResult);
         LOGGER.info("NPC {} completed a sleep cycle: {}", npc.getUUID(), report);
         return report.toString();
+    }
+
+    /**
+     * C's consolidation pass: if the NPC's action book (B-flagged memories) has gotten girthy, run
+     * the consolidator to distill it. Returns a short report, or a no-op message when it didn't run.
+     */
+    private String runConsolidationPass() {
+        try {
+            final NpcConsolidator consolidator =
+                new NpcConsolidator(server, npc.getUUID(), config, llmClient);
+            if (!NpcConsolidator.shouldConsolidate(server, npc.getUUID())) {
+                return "Action book not yet girthy; consolidation skipped.";
+            }
+            final String result = consolidator.consolidate();
+            // Publish C's activity to the spectator overlay so you can see the consolidator running.
+            final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
+            com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName,
+                "C CONSOLIDATE", result);
+            return result;
+        } catch (final Exception e) {
+            LOGGER.error("Consolidation pass failed for NPC {}", npc.getUUID(), e);
+            return "Consolidation skipped (error).";
+        }
     }
 
     /**

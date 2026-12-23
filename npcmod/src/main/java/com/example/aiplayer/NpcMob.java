@@ -31,6 +31,10 @@ public class NpcMob extends Mob {
         super(type, level);
         // This entity is invisible — the Mannequin is what the player sees
         this.setInvisible(true);
+        // Require persistence so the brain is never despawned/removed by the game's natural entity
+        // cleanup. If the brain is lost, the NPC becomes a "face without a body" (no pathfinding,
+        // moves fail). Persistence keeps it alive alongside the face.
+        this.setPersistenceRequired();
         this.jobManager = new NpcJobManager(this.getUUID());
     }
     

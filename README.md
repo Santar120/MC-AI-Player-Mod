@@ -156,19 +156,26 @@ Minecraft/Forge on first build).
 
 ## How it works (short version)
 
-- NPCs are vanilla **Mannequin** entities with per-NPC persistent records under
-  `<world>/AI-player/<uuid>/`; longer-lived shared world knowledge is saved separately.
+- NPCs are vanilla **Mannequin** entities (the visible "face") paired with an invisible
+  **NpcMob** "brain" entity that handles pathfinding/movement, with per-NPC persistent records
+  under `<world>/AI-player/<uuid>/`; longer-lived shared world knowledge is saved separately.
+- The NPC's mind uses an **A/B/C cognitive architecture**: **A** (conscious) acts each turn,
+  **B** (the reconciler) diffs state after each action and flags memorable events, and **C** (the
+  consolidator) compresses accumulated memories. See `docs/ABC-ARCHITECTURE-PLAN.md`.
 - On each autonomous turn, the mod builds a conversation (system prompt + memory + session
-  history), sends it to your LLM, and executes any **tool calls** the model requests (mine, move,
-  say, craft, …). Requests run asynchronously; world-changing actions are applied on the server
-  thread.
-- Local perception is an 11×11 X/Z walk-surface grid with a vertical search of 11 blocks in either
-  direction, not a complete 3D voxel dump. The rolling lattice remembers only scanned cells and
-  clears on server stop/removal; it is separate from persistent semantic world knowledge.
+  history + a short "story so far" briefing from B), sends it to your LLM, and executes any
+  **tool calls** the model requests (mine, move, say, craft, …). Requests run asynchronously;
+  world-changing actions are applied on the server thread.
+- Perception is **pull-based**: the NPC gets a compact passive summary each turn and calls the
+  `perceive` tool for full detail on demand, rather than being force-fed a grid every turn.
+- **Movement is synchronous** (waits for arrival), **`gather`** autonomously chops a whole
+  tree/vein in one call, and **`build_shelter`** has tiered templates (starter/house/fancy) with
+  automated site preparation.
 - A **sleep/compaction** cycle summarizes old history into a continuity summary when the context
   window fills, so long-running NPCs don't blow past their token limit.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and
+[docs/ABC-ARCHITECTURE-PLAN.md](docs/ABC-ARCHITECTURE-PLAN.md) for the A/B/C cognitive design.
 
 ---
 

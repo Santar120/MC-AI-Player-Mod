@@ -501,6 +501,17 @@ public final class NpcData {
 
     // ---- Inventory ----
 
+    /** Counts the non-empty inventory slots (used by plan verification and the reconciler). */
+    public static int countItems(final Mannequin npc) {
+        int count = 0;
+        for (int slot = 0; slot < INVENTORY_SIZE; slot++) {
+            if (!getItem(npc, slot).isEmpty()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /** Returns the item in the given inventory slot, or ItemStack.EMPTY. */
     public static ItemStack getItem(final Mannequin npc, final int slot) {
         final ListTag items = getTag(npc).getListOrEmpty(TAG_INVENTORY);

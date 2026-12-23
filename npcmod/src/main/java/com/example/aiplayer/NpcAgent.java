@@ -110,7 +110,9 @@ public final class NpcAgent {
         final List<JsonObject> messages = onServerThread(() -> buildWire(session, memories));
         com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
             "TURN INPUT", userMessage);
-        return new PreparedTurn(messages, tools.specs(), userMsg);
+        // A gets the simplified toolset (specsForAgent): the action vocabulary, not the memory/knowledge
+        // tools, which are B/C territory now. See NpcToolRegistry.specsForAgent.
+        return new PreparedTurn(messages, tools.specsForAgent(), userMsg);
     }
 
     public String runTurn(final PreparedTurn preparedTurn) {
@@ -129,6 +131,11 @@ public final class NpcAgent {
         int stuckNudges = 0;
         final int MAX_STUCK_NUDGES = 2;
         boolean stuckSignal = false;
+
+        // Plan step verification: capture an NPC state snapshot when the current plan step begins, so
+        // advance_plan can mechanically verify the step's outcome ("code the checks"). Re-captured
+        // whenever the step index changes.
+        capturePlanStepSnapshot();
 
         while (true) {
             final boolean executingPlan = hasActivePlan();
@@ -213,9 +220,14 @@ public final class NpcAgent {
                     lastCallSignature = call.name() + '(' + call.arguments() + ")@" + positionAndFacing;
                     com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
                         "TOOL CALL: " + call.name(), call.arguments());
+                    // B (the reconciler): snapshot state before the action so it can diff afterward.
+                    final NpcReconciler.Snapshot beforeAction = onServerThread(
+                        () -> NpcReconciler.Snapshot.of(npc));
                     result = tools.execute(call.name(), call.arguments());
                     com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
                         "TOOL RESULT: " + call.name(), result);
+                    // B reconciles the action: diff before/after, flag anything memorable, persist flags.
+                    reconcileAction(call.name(), result, beforeAction);
                     executedCalls++;
                     if (isBlockedResult(result)) {
                         stuckSignal = true;
@@ -337,6 +349,58 @@ public final class NpcAgent {
         };
     }
 
+    /**
+     * Captures an NPC state snapshot for the current plan step (the "code the checks" half of plan
+     * execution). Re-captures only when the plan's current step index changes, so advance_plan has a
+     * "step began" baseline to verify the step's outcome against. Runs on the server thread.
+     */
+    private void capturePlanStepSnapshot() {
+        onServerThread(() -> {
+            final NpcPlan plan = NpcPlan.load(server, npc.getUUID());
+            if (plan == null || !NpcPlan.STATUS_ACTIVE.equals(plan.status)) {
+                return null;
+            }
+            final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+            if (state == null) {
+                return null;
+            }
+            if (state.planStepIndex != plan.currentStep) {
+                state.planStepIndex = plan.currentStep;
+                state.planStepSnapshot = NpcReconciler.Snapshot.of(npc);
+            }
+            return null;
+        });
+    }
+
+    /**
+     * B (the reconciler): diffs the NPC's state before vs. after an action, logs the delta, and
+     * persists anything B flags as worth remembering. Runs on the server thread (it reads entity
+     * state and writes memory files). B's default is silence — routine actions produce no output.
+     */
+    private void reconcileAction(final String actionName, final String result,
+                                 final NpcReconciler.Snapshot before) {
+        onServerThread(() -> {
+            final NpcReconciler.Snapshot after = NpcReconciler.Snapshot.of(npc);
+            final NpcReconciler.Result reconciliation =
+                NpcReconciler.reconcile(npc, before, after, actionName, result);
+            if (!reconciliation.isSilent()) {
+                // Surface the delta + flags on the trace so the debug view shows B is running.
+                final StringBuilder trace = new StringBuilder();
+                for (final String delta : reconciliation.deltas()) {
+                    trace.append(delta).append(' ');
+                }
+                for (final NpcReconciler.Flag flag : reconciliation.flags()) {
+                    trace.append("[").append(flag.kind()).append("] ").append(flag.text()).append(' ');
+                }
+                com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+                    "B RECONCILE: " + actionName, trace.toString().trim());
+                // B is the memory gatekeeper: persist flagged items as durable memories.
+                NpcReconciler.persistFlags(server, npc.getUUID(), reconciliation);
+            }
+            return null;
+        });
+    }
+
     private <T> T onServerThread(final java.util.function.Supplier<T> action) {
         if (server.isSameThread()) {
             return action.get();
@@ -365,7 +429,16 @@ public final class NpcAgent {
         // System prompt.
         final JsonObject system = new JsonObject();
         system.addProperty("role", "system");
-        final String passiveObservation = tools.execute("perceive", "{}");
+        // Pull-not-push perception: instead of force-feeding the full perceive grid every turn (the
+        // heavy push), give A a compact passive observation (position, water/air, ground, fire, light)
+        // — the "gist" a human has without staring at every block. A can still call the perceive tool
+        // for full detail when it actually needs it. B's briefing (added below) supplies the "story so
+        // far", so A doesn't need the raw grid re-pushed each turn.
+        final String passiveObservation = describePassiveState(npc);
+        // Passive nearby-resources glance: a compact scan of notable blocks (logs, ores, etc.) in
+        // front of the NPC (the direction it's facing), so it can plan ("I see wood ahead") without
+        // always having to call perceive. Thin by design — only notable blocks, short range.
+        final String nearbyView = onServerThread(() -> describeNearbyInView(npc));
         com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
             "STATE", describeTraceState(npc));
         com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
@@ -373,9 +446,25 @@ public final class NpcAgent {
         com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
             "OBSERVATION", passiveObservation);
         system.addProperty("content", buildSystemPrompt(memories)
-            + "\nCurrent server-observed surroundings:\n"
-            + passiveObservation);
+            + "\nCurrent surroundings (compact): " + passiveObservation
+            + (nearbyView.isEmpty() ? "" : "\nIn front of you: " + nearbyView)
+            + "\n(For full detail on blocks/entities around you, call the perceive tool — you don't "
+            + "need it every turn; use it when you're about to act on something you can't see clearly.)");
         messages.add(system);
+
+        // B's "story so far" briefing: a short, pull-not-push narrative of recent activity and
+        // anything B flagged as memorable. This is the subconscious reconciler handing the conscious
+        // agent its context, so A doesn't have to re-derive "what just happened" from the raw grid.
+        // B's default is silence — if there's nothing notable, no briefing message is added.
+        final String briefing = onServerThread(() ->
+            NpcReconciler.buildBriefing(server, npc.getUUID(), NpcReconciler.recentDeltas(npc.getUUID())));
+        if (!briefing.isEmpty()) {
+            final JsonObject briefingMsg = new JsonObject();
+            briefingMsg.addProperty("role", "system");
+            briefingMsg.addProperty("content", "Your recent story so far (from your own memory of what you did):\n"
+                + briefing);
+            messages.add(briefingMsg);
+        }
 
         // Recent chat heard from nearby players AND other nearby AI Players, so the NPC can see and
         // respond to it (this is how NPCs hold conversations with each other, not just with players).
@@ -482,6 +571,81 @@ public final class NpcAgent {
     }
 
     /** Compact world-state facts injected into every prompt without requiring a tool call. */
+    /**
+     * A thin passive "glance" at notable blocks in front of the NPC (the direction it's facing), so
+     * it can plan ("I see wood/ore/water ahead") without always calling perceive. Scans a short
+     * range ahead and reports only notable blocks (logs, ores, water, lava, and a few structure
+     * blocks) — not every block. Returns an empty string if nothing notable is in view.
+     */
+    public static String describeNearbyInView(final Mannequin npc) {
+        final net.minecraft.world.level.Level level = npc.level();
+        final net.minecraft.core.BlockPos feet = npc.blockPosition();
+        final net.minecraft.core.Direction facing = npc.getDirection();
+        // Scan a short corridor in front of the NPC: a few blocks ahead, at foot/head height.
+        final int ahead = 6;
+        final java.util.Map<String, Integer> counts = new java.util.LinkedHashMap<>();
+        net.minecraft.core.BlockPos nearest = null;
+        double nearestDistSqr = Double.MAX_VALUE;
+        for (int d = 1; d <= ahead; d++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                final net.minecraft.core.BlockPos pos = feet.relative(facing, d).offset(0, dy, 0);
+                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                if (state.isAir()) {
+                    continue;
+                }
+                final String label = classifyNotable(state);
+                if (label != null) {
+                    counts.merge(label, 1, Integer::sum);
+                    final double distSqr = pos.distSqr(feet);
+                    if (distSqr < nearestDistSqr) {
+                        nearestDistSqr = distSqr;
+                        nearest = pos;
+                    }
+                }
+            }
+        }
+        if (counts.isEmpty()) {
+            return "";
+        }
+        final StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (final java.util.Map.Entry<String, Integer> entry : counts.entrySet()) {
+            if (!first) {
+                sb.append(", ");
+            }
+            first = false;
+            sb.append(entry.getValue()).append("x ").append(entry.getKey());
+        }
+        if (nearest != null) {
+            sb.append(" (nearest ~").append((int) Math.sqrt(nearestDistSqr)).append(" blocks ahead)");
+        }
+        return sb.toString();
+    }
+
+    /** Classifies a block as "notable" for the passive glance, or null if it's ordinary. */
+    private static String classifyNotable(final net.minecraft.world.level.block.state.BlockState state) {
+        final net.minecraft.world.level.block.Block block = state.getBlock();
+        if (state.is(net.minecraft.tags.BlockTags.LOGS)) {
+            return "wood/logs";
+        }
+        if (state.is(net.minecraft.tags.BlockTags.LEAVES)) {
+            return "leaves";
+        }
+        if (state.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) {
+            return "water";
+        }
+        if (state.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) {
+            return "lava";
+        }
+        // Ores (coal/iron/gold/etc.) — match by registry id containing "ore" or common gem names.
+        final String id = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).getPath();
+        if (id.contains("ore") || id.contains("diamond") || id.contains("emerald")
+                || id.contains("redstone") || id.contains("lapis") || id.contains("coal")) {
+            return "ore (" + id + ")";
+        }
+        return null;
+    }
+
     public static String describePassiveState(final Mannequin npc) {
         final net.minecraft.core.BlockPos position = npc.blockPosition();
         final StringBuilder state = new StringBuilder("Location: ")
@@ -646,22 +810,35 @@ public final class NpcAgent {
 
         // Behavioral guidance to prevent the runaway-loop / command-abuse issues.
         sb.append("Important rules:\n");
-        sb.append("- At the start of every turn you are automatically given a fresh local grid and its material-symbol definitions; do NOT call perceive just to identify symbols. You MUST decode that legend before choosing a route or gathering target: columns are X, rows are Z, the symbol names the surface block, #symbol is a visible obstacle, and the height suffix is relative Y. Treat '?' as unknown, never as open space. If you are circling a safe patch or making no progress, choose a different route and explore toward a visible target instead of repeating the same movement.\n");
-        sb.append("- Shared spatial memory is available through world_knowledge. Use known locations to avoid rediscovering resources and hazards; record only useful landmarks and waypoints, not every ordinary block. find_resource and cave_explore save the resource and hazard locations they discover. Treat stale records as unverified and recheck them on arrival.\n");
-        sb.append("- Your short-term explored lattice is a sparse 3D cache of confirmed cells from your 11x11 grid scans. Query explored_lattice for remembered geometry; it never reveals unscanned terrain. AI Players exchange these observations only while they are in the same chunk, keep separate maps after splitting, and forget cells more than eight chunks away.\n");
+        sb.append("- You are NOT given the full grid every turn anymore. You get a compact surroundings summary (position, water/air, ground, fire, light) plus your own recent story so far. Call the perceive tool when you need full detail on blocks/entities before acting on something you can't see clearly. When you do perceive, decode its legend before choosing a route or gathering target: columns are X, rows are Z, the symbol names the surface block, #symbol is a visible obstacle, and the height suffix is relative Y. Treat '?' as unknown, never as open space. If you are circling a safe patch or making no progress, choose a different route and explore toward a visible target instead of repeating the same movement.\n");
+        sb.append("- You don't query world knowledge or the explored lattice directly anymore — your subconscious (the reconciler) maintains shared spatial memory and hands you what's relevant in your briefing. Use known locations from your briefing to avoid rediscovering resources and hazards. Treat stale records as unverified and recheck them on arrival.\n");
         sb.append("- Do NOT repeat the same action or message you already did recently. If you already said hello, do not say it again. Vary your behavior.\n");
         sb.append("- You get a turn every few seconds. You can chain several tool-steps within a turn, and your plan persists across turns — so work through your plan step by step rather than restarting it.\n");
         sb.append("- For multi-step work, make a plan first, then you may request up to ").append(MAX_TOOL_CALLS_PER_RESPONSE)
             .append(" ordered tool actions in one response. They execute one at a time in order, but you will not see results until the batch finishes. Only batch actions whose targets and order are already clear; do not batch dependent actions or advance a plan step in the same batch as the work it represents. A failure stops the rest of the batch so you can replan. Never run actions in parallel or repeat block-breaking calls blindly. Continue an active plan across responses until it is complete.\n");
-        sb.append("- run_command only permits read-only inspection of your own entity data with 'data get entity @s'. Do not try other commands; use the dedicated tools for actions.\n");
         sb.append("- To build, you must first GATHER materials (mine wood, collect blocks). Do not expect items to appear out of nowhere.\n");
         sb.append("- For a whole house or shelter, use build_shelter instead of chaining place_block calls or inventing dozens of coordinates. It places and verifies a fixed 5x5 shelter in one tool execution, with a 2-block doorway, 3-block walls, and a flat roof; it needs 71 stable full blocks, a flat dry site, and places the doorway on the north side. Sand, gravel, and other falling blocks are unsafe; choose planks, stone, or sandstone. Give the tool a nearby site and wait for its result. Only say the shelter step is complete after the tool reports success and a fresh observation confirms it.\n");
         sb.append("- Blocks recorded in your own build are protected from mining and gathering. Use repair for damage. Set mine_block demolish=true only when a player explicitly asks you to tear down that part of your structure.\n");
-        sb.append("- Do not dig straight down or mine the block supporting your feet. Mine only for a specific nearby resource or active plan; ");
-        sb.append("prefer surface activities, exploration, farming, forestry, crafting, building, fishing, and social interaction when appropriate.\n");
+        sb.append("- Do not recklessly dig straight down or mine the block supporting your feet (you'd fall in). ");
+        sb.append("Mine only for a specific nearby resource or active plan; prefer surface activities, exploration, ");
+        sb.append("farming, forestry, crafting, building, fishing, and social interaction when appropriate. ");
+        sb.append("EXCEPTION — getting down from a tree/high place: if you're stuck HIGH UP (e.g. on top of a tree), ");
+        sb.append("you CAN mine the wood/block directly below you to descend. Mine down layer by layer (one block at ");
+        sb.append("a time, re-checking after each) until you reach the ground. This is the intended way to get down — ");
+        sb.append("you are never truly stuck on a tree. Use gather or mine_block downward to descend safely.\n");
         sb.append("- When an active goal requires leaving a cave/tunnel or reaching a higher visible walk surface, do not keep mining a level tunnel. Preserve the solid block that will support the raised step, mine the two blocks directly above that support for a two-block-high clearance, then jump onto the step. Use exact coordinates for both clearance blocks and re-perceive after each break; mine_block direction 'up' clears only one block above your feet. If no safe raised step or exit is visible, stop digging forward and look for another route or known open space.\n");
         sb.append("- When hungry, EAT food you already have (use the eat tool) instead of asking others for it.\n");
         sb.append("- Vary your actions based on your role, needs, and surroundings; do not make mining your default activity.\n");
+        sb.append("- GATHER WOOD FROM TREES, NOT BUILDINGS. Never mine the wood of houses, villages, or any ")
+            .append("structure — that's vandalism, not gathering. Look for actual trees (tall trunks with leaves), ")
+            .append("not rectangular buildings. If no trees are nearby, explore to find one rather than breaking ")
+            .append("apart a village or town.\n");
+        sb.append("- STICK WITH YOUR GOAL. Once you have a long-term goal and an active plan, commit to it across turns. ")
+            .append("Do NOT re-declare or change your goal just because a turn passed or you took a detour. ")
+            .append("A temporary obstacle (e.g. you're stuck in a tree, need to gather a material) is a reason to ")
+            .append("work through it or adjust your PLAN's steps — not to abandon your GOAL. Only change your goal ")
+            .append("if your fundamental situation or aspirations genuinely change. Flailing between goals looks ")
+            .append("aimless; locking in and making progress looks intentional.\n");
         sb.append("- Prefer a purposeful concrete action over idle 'hello' messages.\n");
         sb.append("- When a player talks to you, respond meaningfully to what they actually said.\n");
         sb.append("- If you get STUCK on an objective (e.g. you can't build a bed because you lack materials, or a step is blocked), ");

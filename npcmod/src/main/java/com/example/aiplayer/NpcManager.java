@@ -79,6 +79,20 @@ public final class NpcManager {
         /** Ticks remaining before the next short point-to-point stride. */
         public int walkTickCounter = 0;
 
+        // ---- Synchronous movement (wait until arrival before the next action) ----
+        /** Completes when the current synchronous walk finishes (arrived, blocked, or timed out). */
+        public java.util.concurrent.CompletableFuture<String> walkCompletion;
+        /** Ticks the current synchronous walk has been running (for the timeout). */
+        public int walkSyncTicks = 0;
+        /** Max ticks a synchronous walk waits before giving up (so a stuck path can't hang the turn). */
+        public static final int WALK_SYNC_TIMEOUT_TICKS = 200;
+
+        // ---- Plan step verification (the "code the checks" half of plan execution) ----
+        /** The plan step index this snapshot was captured for (so we re-capture when the step changes). */
+        public int planStepIndex = -1;
+        /** NPC state snapshot taken when the current plan step began, used to verify the step's outcome. */
+        public NpcReconciler.Snapshot planStepSnapshot;
+
         // ---- Relationships / following ----
         /** The player UUID this NPC is following (set by the follow behavior or a friend relationship). */
         public UUID followTarget;
@@ -152,6 +166,14 @@ public final class NpcManager {
      * LLM every single tick; the real pacing comes from the LLM's own latency plus this floor.
      */
     public static final int AUTONOMY_TURN_INTERVAL = 40;
+
+    /**
+     * Multiplier applied to the turn interval when the NPC is in water. Water movement is much slower
+     * than land, so rapid turns just make the NPC oscillate back-and-forth without covering ground.
+     * Multiplying the interval (waiting longer between turns) lets slow water movement actually make
+     * progress toward a destination instead of thrashing. ~5x means water turns happen ~5x slower.
+     */
+    public static final double WATER_TURN_PACING_MULTIPLIER = 5.0;
 
     private static final Map<UUID, NpcState> STATES = new ConcurrentHashMap<>();
 
@@ -294,7 +316,7 @@ public final class NpcManager {
 
         final net.minecraft.core.BlockPos spawn = overworld.getRespawnData().globalPos().pos();
         final int safeY = overworld.getHeight(
-            net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, spawn.getX(), spawn.getZ());
+            net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, spawn.getX(), spawn.getZ());
         final Vec3 base = new Vec3(spawn.getX() + 0.5, safeY, spawn.getZ() + 0.5);
 
         final java.util.Random random = new java.util.Random();
@@ -312,7 +334,7 @@ public final class NpcManager {
             final int x = spawn.getX() + ox;
             final int z = spawn.getZ() + oz;
             final int y = overworld.getHeight(
-                net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, x, z);
+                net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
             final Vec3 position = new Vec3(x + 0.5, y, z + 0.5);
 
             String name = AIPlayerConfig.spawnName(i);
@@ -1055,6 +1077,7 @@ public final class NpcManager {
     public static void removeNpc(final UUID uuid) {
         final NpcState state = STATES.remove(uuid);
         NpcSpatialMemory.clear(uuid);
+        NpcReconciler.clearRecentDeltas(uuid);
         if (state != null && state.miningJob != null) {
             state.miningJob.completion.complete("Mining canceled because the AI Player was removed.");
         }
@@ -1145,6 +1168,13 @@ public final class NpcManager {
 
                 // Re-apply the chunk force-load ticket so the NPC's chunks stay loaded.
                 loadChunksForNpc(level, mannequin);
+
+                // Ensure this NPC has a brain. A restored-state NPC may still be missing its brain
+                // (e.g. the brain entity was lost when its chunk unloaded), which would leave it a
+                // "face without a body" — no pathfinding, moves fail. Repair it here too.
+                if (findLinkedBrain(level, mannequin.getUUID()) == null) {
+                    repairMissingBrain(level, mannequin);
+                }
             }
         }
     }
@@ -1213,11 +1243,19 @@ public final class NpcManager {
                     continue;
                 }
 
+                // Safety net: if this NPC has no linked brain (e.g. it respawned before the respawn
+                // fix, or a brain was lost/despawned), repair it so pathfinding/movement works again.
+                // Checked every 20 ticks (1s) so a lost brain is restored quickly.
+                if (state.tick % 20 == 0 && findLinkedBrain(level, mannequin.getUUID()) == null) {
+                    repairMissingBrain(level, mannequin);
+                }
+
                 // Player-like survival: hunger, regeneration, starvation, and respawn.
                 tickSurvival(mannequin, state, level, hardcore);
 
                 state.tick++;
                 tickMining(mannequin, state, level);
+                tickWalking(mannequin, state, level);
                 // DISABLED: Old hand-rolled water safety system.
                 // The NpcMob has built-in swimming behavior (Swim goal, buoyancy, air management).
                 // Kept here for reference; will be removed once the new system is fully validated.
@@ -1333,6 +1371,84 @@ public final class NpcManager {
         }
     }
 
+    /**
+     * Ticks a synchronous walk: completes the walk's future when the NPC has arrived (path done),
+     * gotten stuck (no progress for a while), or hit the timeout. This lets the move tool block the
+     * agent thread until the walk actually finishes, so "move then mine" means "walk there, THEN mine"
+     * instead of firing the next action mid-walk.
+     */
+    private static void tickWalking(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        final java.util.concurrent.CompletableFuture<String> completion = state.walkCompletion;
+        if (completion == null) {
+            return;
+        }
+        final NpcMob brain = findLinkedBrain(level, mannequin.getUUID());
+        state.walkSyncTicks++;
+
+        // Timeout: don't let a stuck path hang the turn forever. In water, movement is much slower,
+        // so allow a longer timeout (scaled by the water multiplier) — otherwise a long water crossing
+        // times out partway and the NPC re-decides, causing back-and-forth oscillation.
+        final int timeout = mannequin.isInWater()
+            ? (int) (NpcState.WALK_SYNC_TIMEOUT_TICKS * WATER_TURN_PACING_MULTIPLIER)
+            : NpcState.WALK_SYNC_TIMEOUT_TICKS;
+        if (state.walkSyncTicks >= timeout) {
+            finishSyncWalk(state, "Walk timed out after " + state.walkSyncTicks
+                + " ticks; the NPC may be blocked. Check perceive and choose a reachable waypoint.");
+            return;
+        }
+
+        // Arrived: the brain's path is done (or there's no active path and it's near the target).
+        if (brain != null) {
+            final boolean pathDone = brain.getNavigation().getPath() == null || brain.getNavigation().isDone();
+            if (pathDone) {
+                finishSyncWalk(state, "Arrived at the destination.");
+                return;
+            }
+        } else {
+            // No brain: can't track the path; finish so we don't hang.
+            finishSyncWalk(state, "Walk ended (no brain to track the path).");
+            return;
+        }
+    }
+
+    /** Completes and clears the synchronous walk future. */
+    private static void finishSyncWalk(final NpcState state, final String result) {
+        final java.util.concurrent.CompletableFuture<String> completion = state.walkCompletion;
+        state.walkCompletion = null;
+        state.walkSyncTicks = 0;
+        if (completion != null) {
+            completion.complete(result);
+        }
+    }
+
+    /**
+     * Starts a synchronous walk: begins the brain's path to the destination and registers a future
+     * that the tick loop completes on arrival/timeout. Returns the future (the caller blocks the agent
+     * thread on it). Must run on the server thread.
+     */
+    public static java.util.concurrent.CompletableFuture<String> startSyncWalk(
+            final ServerLevel level, final Mannequin mannequin, final NpcMob brain,
+            final net.minecraft.core.BlockPos dest) {
+        final NpcState state = STATES.get(mannequin.getUUID());
+        if (state == null) {
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                "Error: movement state is unavailable; no walk was started.");
+        }
+        // Clear any in-progress walk.
+        finishSyncWalk(state, "Superseded by a new walk.");
+        brain.getNavigation().stop();
+        final boolean pathStarted = brain.getNavigation().moveTo(
+            dest.getX() + 0.5, dest.getY() + 0.5, dest.getZ() + 0.5, 1.0);
+        if (!pathStarted) {
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                "Could not start a path to (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
+                + "). The target may be unreachable.");
+        }
+        state.walkCompletion = new java.util.concurrent.CompletableFuture<>();
+        state.walkSyncTicks = 0;
+        return state.walkCompletion;
+    }
+
     private static void tickMining(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
         final MiningJob job = state.miningJob;
         if (job == null) {
@@ -1346,6 +1462,31 @@ public final class NpcManager {
 
         mannequin.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
             Vec3.atCenterOf(job.target));
+        // Orient the BRAIN toward the mining target too. The brain's rotation is what gets synced to
+        // the face every tick (syncToMannequin sets the face's YRot/YHeadRot from the brain), so if we
+        // only lookAt on the face, the sync immediately snaps it back to the brain's movement direction
+        // and the NPC never appears to look at the block it's mining. Orienting the brain makes the
+        // facing stick.
+        final NpcMob brain = findLinkedBrain(level, mannequin.getUUID());
+        if (brain != null) {
+            final Vec3 eye = brain.getEyePosition();
+            final Vec3 targetCenter = Vec3.atCenterOf(job.target);
+            final double dx = targetCenter.x - eye.x;
+            final double dz = targetCenter.z - eye.z;
+            final double dy = targetCenter.y - eye.y;
+            final double horizontal = Math.sqrt(dx * dx + dz * dz);
+            brain.setYRot((float) Math.toDegrees(Math.atan2(-dx, dz)));
+            brain.setYHeadRot(brain.getYRot());
+            brain.setXRot((float) Math.toDegrees(-Math.atan2(dy, horizontal)));
+            // Diagnostic: confirm the brain is being oriented toward the mining target, and show the
+            // face's rotation (set by syncToMannequin) so we can see if the facing propagates.
+            if (job.elapsedTicks % 10 == 0) {
+                LOGGER.info("[AI mine-face] target={} brainYaw={} brainXRot={} faceYaw={} faceHeadYaw={}",
+                    job.target.toShortString(), String.format("%.1f", brain.getYRot()),
+                    String.format("%.1f", brain.getXRot()), String.format("%.1f", mannequin.getYRot()),
+                    String.format("%.1f", mannequin.getYHeadRot()));
+            }
+        }
         job.elapsedTicks++;
         if (job.elapsedTicks % 6 == 0) {
             mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
@@ -1366,6 +1507,12 @@ public final class NpcManager {
                 "Failed to mine the " + job.block.getName().getString() + ".");
             return;
         }
+
+        // Make unsupported blocks above collapse/fall the way they would for a player break:
+        // snow layers collapse, sand/gravel fall. destroyBlock alone doesn't always trigger the
+        // neighbor update that makes them fall, so we explicitly notify + schedule an update, and
+        // as a guaranteed fallback, directly break any collapsible block that can no longer survive.
+        collapseUnsupportedAbove(level, job.target);
 
         // Keep the remembered lattice in sync so the grid does not show stale surface info.
         if (level.getServer() != null) {
@@ -1421,6 +1568,32 @@ public final class NpcManager {
             }
         }
         return collected;
+    }
+
+    /**
+     * Makes blocks above a just-broken position collapse/fall the way they would for a player break:
+     * snow layers collapse, sand/gravel fall. First notifies + schedules an update (the vanilla-style
+     * path), then as a guaranteed fallback, directly breaks any collapsible block that can no longer
+     * survive (so snow/sand never hover). Handles a small stack of blocks (a column can collapse).
+     */
+    private static void collapseUnsupportedAbove(final net.minecraft.server.level.ServerLevel level,
+                                                 final net.minecraft.core.BlockPos broken) {
+        net.minecraft.core.BlockPos pos = broken.above();
+        // Walk up a few blocks (a column of snow/sand can all lose support and collapse).
+        for (int i = 0; i < 4 && !level.getBlockState(pos).isAir(); i++) {
+            final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+            final net.minecraft.world.level.block.Block block = state.getBlock();
+            // Notify + schedule the vanilla-style update first.
+            level.updateNeighborsAt(pos, block);
+            level.getBlockTicks().schedule(new net.minecraft.world.ticks.ScheduledTick<>(
+                block, pos, level.getGameTime(), 0L));
+            // Guaranteed fallback: if this block can no longer survive (lost its support), break it
+            // directly so it drops instead of hovering. Snow layers, sand, gravel, etc.
+            if (!state.canSurvive(level, pos)) {
+                level.destroyBlock(pos, true, null, 0);
+            }
+            pos = pos.above();
+        }
     }
 
     private static void finishMining(final Mannequin mannequin, final NpcState state,
@@ -1548,10 +1721,16 @@ public final class NpcManager {
         if (spawn == null) {
             spawn = level.getRespawnData().globalPos().pos();
         }
-        final int safeY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, spawn.getX(), spawn.getZ());
+        final int safeY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, spawn.getX(), spawn.getZ());
         final net.minecraft.core.BlockPos respawnPos = new net.minecraft.core.BlockPos(spawn.getX(), safeY, spawn.getZ());
 
-        // Remove the dead entity.
+        // Remove the dead entity AND its old brain (the brain is a separate entity linked by UUID;
+        // if we don't discard it, a stale brain lingers at the death position and fights the revived
+        // face). Then we create a fresh brain for the revived NPC below.
+        final NpcMob oldBrain = findLinkedBrain(level, npcUuid);
+        if (oldBrain != null) {
+            oldBrain.discard();
+        }
         deadNpc.discard();
         STATES.remove(deadNpc.getUUID());
 
@@ -1569,6 +1748,17 @@ public final class NpcManager {
         NpcData.setTag(revived, persistentData);
         NpcData.setSpawnPoint(revived, spawn);
 
+        // Create a FRESH brain for the revived NPC and link it (the old brain was discarded above).
+        // Without this, a respawned NPC has no brain: pathfinding can't run, moves fail with
+        // "movement state unavailable", and the NPC is effectively a face without a body.
+        final NpcMob brain = NPC_MOB_TYPE.get().create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+        if (brain != null) {
+            brain.absSnapTo(respawnPos.getX() + 0.5, respawnPos.getY(), respawnPos.getZ() + 0.5,
+                deadNpc.getYRot(), 0.0F);
+            brain.setLinkedMannequinUuid(revived.getUUID());
+            level.addFreshEntity(brain);
+        }
+
         if (level.addFreshEntity(revived)) {
             final NpcState newState = new NpcState();
             newState.behavior = state.behavior;
@@ -1584,6 +1774,60 @@ public final class NpcManager {
             if (level.getServer() != null) {
                 NpcFileStorage.save(level.getServer(), revived);
             }
+        }
+    }
+
+    /** Finds the NpcMob brain linked to the given NPC UUID, or null if none exists. */
+    private static NpcMob findLinkedBrain(final net.minecraft.server.level.ServerLevel level, final UUID npcUuid) {
+        for (final net.minecraft.world.entity.Entity entity : level.getAllEntities()) {
+            if (entity instanceof NpcMob mob
+                    && mob.getLinkedMannequinUuid() != null
+                    && mob.getLinkedMannequinUuid().equals(npcUuid)) {
+                return mob;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Safety net: creates and links a fresh NpcMob brain for an NPC that lost its brain (so it can
+     * move/pathfind again). Used when a brainless NPC is detected in the tick loop.
+     */
+    /**
+     * Public entry point for self-healing: ensures an NPC has a linked brain, creating one if it's
+     * missing. Used by tools (e.g. move) that need a brain but find it absent, so the NPC can recover
+     * on the fly instead of failing. Also ensures the NPC has an NpcState.
+     */
+    public static void ensureBrainAndState(final net.minecraft.server.level.ServerLevel level,
+                                           final Mannequin mannequin) {
+        if (findLinkedBrain(level, mannequin.getUUID()) == null) {
+            repairMissingBrain(level, mannequin);
+        }
+        // Ensure state exists too (the move tool's legacy fallback needs it; and autonomy/tick logic
+        // expects it). Recreate a fresh state if missing, preserving persisted autonomy.
+        if (!STATES.containsKey(mannequin.getUUID())) {
+            final NpcState state = new NpcState();
+            state.anchor = mannequin.position();
+            state.autonomous = NpcData.getAutonomous(mannequin);
+            STATES.put(mannequin.getUUID(), state);
+            loadChunksForNpc(level, mannequin);
+        }
+    }
+
+    private static void repairMissingBrain(final net.minecraft.server.level.ServerLevel level,
+                                           final Mannequin mannequin) {
+        final NpcMob brain = NPC_MOB_TYPE.get().create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+        if (brain == null) {
+            return;
+        }
+        brain.absSnapTo(mannequin.getX(), mannequin.getY(), mannequin.getZ(),
+            mannequin.getYRot(), 0.0F);
+        brain.setLinkedMannequinUuid(mannequin.getUUID());
+        if (level.addFreshEntity(brain)) {
+            LOGGER.info("[AI Player] Repaired missing brain for NPC {} at {}",
+                mannequin.getUUID(), mannequin.blockPosition().toShortString());
+        } else {
+            brain.discard();
         }
     }
 
@@ -2364,7 +2608,14 @@ public final class NpcManager {
             // Pace autonomous turns so an NPC doesn't spin in fast, repetitive cycles. The pacing is
             // configurable (turnPacingTicks); fall back to the default constant if unset.
             final Integer pacing = AIPlayerConfig.TURN_PACING_TICKS.get();
-            final int interval = pacing != null && pacing > 0 ? pacing : AUTONOMY_TURN_INTERVAL;
+            int interval = pacing != null && pacing > 0 ? pacing : AUTONOMY_TURN_INTERVAL;
+            // Slow the turn rate when the NPC is in water (movement is much slower there, so rapid
+            // turns just make it oscillate back-and-forth without making progress). In water, multiply
+            // the interval so it waits longer between turns — giving slow water movement time to
+            // actually cover ground instead of thrashing.
+            if (mannequin.isInWater()) {
+                interval = (int) (interval * WATER_TURN_PACING_MULTIPLIER);
+            }
             if (state.ticksSinceLastTurn < interval) {
                 continue;
             }
@@ -2429,10 +2680,17 @@ public final class NpcManager {
                             // Troubleshooting aid: show how many session messages the NPC actually has
                             // loaded, so a session that keeps resetting to zero is obvious at a glance.
                             final int sessionMessages = NpcSession.load(finalServer, npcUuid).size();
+                            // A/B/C tier status: A is running this turn; B's flag count shows the
+                            // reconciler is active; C is "due" when the action book is girthy.
+                            final int bFlags = NpcConsolidator.countBFlagsForDebug(finalServer, npcUuid);
+                            final boolean cDue = NpcConsolidator.shouldConsolidate(finalServer, npcUuid);
+                            final String tierStatus = "A:running B:" + bFlags + " flags C:"
+                                + (cDue ? "DUE" : "idle");
                             finalServer.execute(() -> finalServer.getPlayerList().broadcastSystemMessage(
                                 net.minecraft.network.chat.Component.literal("[AI cycle] " + npcName
                                     + " — context: " + usedTokens + "/" + windowTokens + " tokens (" + percentage
-                                    + "%, window: " + windowLabel + "), session: " + sessionMessages + " msgs"), false));
+                                    + "%, window: " + windowLabel + "), session: " + sessionMessages + " msgs | "
+                                    + tierStatus), false));
                         }
 
                         // Sleep gate: if context usage is at/above the threshold, the NPC sleeps. If
@@ -2517,13 +2775,51 @@ public final class NpcManager {
             prompt.append("one purposeful action suited to your situation. Choose among exploring, farming, forestry, ");
             prompt.append("building, crafting, fishing, socializing, or gathering a specific needed resource; mining is not the default. ");
             prompt.append("Do NOT repeat something you already did or said recently — check your session history. ");
+            // Movement efficiency: commit to long moves toward visible resources instead of short hops.
+            prompt.append("When you spot a resource (wood, ore) or a destination in the distance, move a ");
+            prompt.append("LONG way toward it in ONE move (up to 128 blocks) — don't hop a few blocks at a ");
+            prompt.append("time and re-decide each step. The move waits until you arrive, so a single long ");
+            prompt.append("move is efficient. ");
             prompt.append("If you have a multi-step job ahead, ");
             prompt.append("use set_plan to plan it out, then carry out clear, independent actions in ordered batches of up to 8 per response. ");
             prompt.append("Review the batch results before using advance_plan, and continue the plan across turns. ");
+            // Strong subtask planning: break big goals into the RIGHT ordered subtasks, gathering
+            // prerequisites FIRST. A house, for example, needs wood gathered before anything else.
+            prompt.append("When planning a big goal, break it into the RIGHT ordered subtasks and gather ");
+            prompt.append("prerequisites FIRST. For example, to BUILD A HOUSE: (1) gather plenty of wood ");
+            prompt.append("(use find_resource for 'wood'/logs, then gather/mine trees) BEFORE building; ");
+            prompt.append("(2) designate/choose a flat build spot; (3) craft a crafting table (you already ");
+            prompt.append("have starter tools — don't waste time making basic tools); (4) build the house ");
+            prompt.append("structure (use build_shelter for a quick starter shelter, or place_block for a ");
+            prompt.append("custom design); (5) place furniture/crafting table/chest inside. Do NOT start ");
+            prompt.append("building before you have the materials gathered. Plan the whole sequence, then ");
+            prompt.append("work through it step by step. ");
+            // Context awareness: don't demolish structures/villages to get wood. Gather from TREES.
+            prompt.append("IMPORTANT — gather wood from TREES, not from buildings. If you're near a village, ");
+            prompt.append("town, or any structure (houses, etc.), do NOT mine its wood — that's vandalism of ");
+            prompt.append("someone's build, not resource gathering. Find actual TREES (look for tall trunks ");
+            prompt.append("with leaves, not rectangular buildings). If there are no trees nearby, explore until ");
+            prompt.append("you find one rather than breaking apart a village. Wood from a tree is renewable and ");
+            prompt.append("expected; wood from a house is not. ");
+            // Being high up (on a tree): the NPC can mine DOWN to get down. Gather/mine_block can mine
+            // the wood below it, so it's never truly stuck on a tree — it can descend by mining down.
+            prompt.append("If you find yourself HIGH UP (e.g. on top of a tree), you are NOT stuck: you ");
+            prompt.append("can mine the wood/block BELOW you to get down — gather and mine_block can mine ");
+            prompt.append("downward, so mine down layer by layer until you reach the ground. Don't panic ");
+            prompt.append("or flail; just mine downward to descend safely. ");
             final String goal = NpcData.getGoal(npc);
             if (goal == null || goal.isBlank()) {
-                prompt.append("You have no long-term goal yet. Choose one that fits your role and surroundings, ");
-                prompt.append("check nearby NPC goals so you do not duplicate them, and save it with set_goal. ");
+                // No goal yet: give a SENSIBLE DEFAULT and strong commitment, so the NPC doesn't
+                // flail by re-deciding its purpose every turn. A classic first goal: gather wood and
+                // build a shelter. Pick ONE, save it, and COMMIT to it.
+                prompt.append("You have no long-term goal yet. Rather than wandering aimlessly, pick ONE ");
+                prompt.append("concrete goal and COMMIT to it — do NOT re-decide your purpose every turn. ");
+                prompt.append("A good first goal is: 'Gather wood and build a shelter/home' (gather wood ");
+                prompt.append("first, then build). You may choose a different goal if one fits your role or ");
+                prompt.append("surroundings better, but once you choose, STICK WITH IT. Check nearby NPC ");
+                prompt.append("goals so you don't duplicate them, then save your choice with set_goal and ");
+                prompt.append("work toward it across many turns. Flailing between goals looks aimless; ");
+                prompt.append("committing to one and making progress looks intentional. ");
             }
         }
         if (hunger <= 6) {
@@ -2562,7 +2858,7 @@ public final class NpcManager {
             .toList();
         if (!nearbyKnowledge.isEmpty()) {
             prompt.append("Known shared locations (nearest first, including legacy records with unknown dimension; ")
-                .append("use world_knowledge list for more and verify stale records):\n");
+                .append("verify stale records on arrival):\n");
             for (final WorldKnowledge.LocationRecord record : nearbyKnowledge) {
                 prompt.append("- [").append(record.category).append("] ").append(record.description)
                     .append(" at (").append(record.x).append(", ").append(record.y).append(", ")

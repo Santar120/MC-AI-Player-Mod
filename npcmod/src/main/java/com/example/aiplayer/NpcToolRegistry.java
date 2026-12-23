@@ -24,7 +24,10 @@ import net.minecraft.world.phys.Vec3;
 public final class NpcToolRegistry {
     private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(NpcToolRegistry.class);
     private static final double MINING_HORIZONTAL_RANGE = 1.8D;
-    private static final double MAX_MINING_REACH = 5.0D;
+    // Reach is generous enough to mine up a tree column: standing beside the trunk and looking up,
+    // the NPC can reach several blocks above its head (a 4-5 block tall tree trunk). Vanilla-ish
+    // reach is ~4.5, but a tool-wielding NPC mining upward benefits from a little extra.
+    private static final double MAX_MINING_REACH = 6.5D;
     private static final double MAX_MINING_APPROACH_DISTANCE = 16.0D;
     private static final String GRID_MATERIAL_SYMBOLS = "abcdefghijklmnopqrstuvwxyz0123456789";
     private static final int GRID_MATERIAL_LIMIT = 32;
@@ -52,7 +55,13 @@ public final class NpcToolRegistry {
         String execute(final JsonObject arguments);
     }
 
-    private interface TimedMiningTool extends Tool {
+    /**
+     * A tool whose execution takes real in-game time (mining animation, walking to a destination).
+     * {@code executeAsync} starts the action on the server thread and returns a future that completes
+     * when the action finishes; the dispatcher blocks the agent thread on it so the next action waits
+     * for this one to complete (instead of firing mid-animation/mid-walk).
+     */
+    private interface TimedTool extends Tool {
         CompletableFuture<String> executeAsync(final JsonObject arguments);
     }
 
@@ -142,20 +151,85 @@ public final class NpcToolRegistry {
         tools.add(new RunCommandTool());
     }
 
-    /** The tool specs in the OpenAI "tools" request format. */
+    /**
+     * The tool specs in the OpenAI "tools" request format — the FULL set (used by the compaction/sleep
+     * loop, which needs the memory tools like recall_memory/save_memory).
+     */
     public JsonArray specs() {
         final JsonArray array = new JsonArray();
         for (final Tool tool : tools) {
-            final JsonObject spec = new JsonObject();
-            spec.addProperty("type", "function");
-            final JsonObject function = new JsonObject();
-            function.addProperty("name", tool.name());
-            function.addProperty("description", tool.description());
-            function.add("parameters", tool.parameters());
-            spec.add("function", function);
-            array.add(spec);
+            array.add(buildSpec(tool));
         }
         return array;
+    }
+
+    /**
+     * The tool specs exposed to the conscious agent (A) on a normal turn — the SIMPLIFIED set.
+     *
+     * <p>Per the A/B/C plan, the memory/knowledge tools are B/C territory now, not A's. A is the
+     * actor: it moves, mines, builds, talks, and plans. It does NOT act as the memory librarian.
+     * B (the reconciler) maintains knowledge and hands A the summary; C consolidates. So the
+     * knowledge/memory tools are hidden from A's normal turn (they stay registered so B/C and the
+     * compaction loop can still use them).</p>
+     *
+     * <p>This shrinks A's toolset from ~44 to ~20 — a vocabulary a human could hold in their head,
+     * where each tool is a real "chapter" rather than a sub-step or a knowledge query.</p>
+     */
+    public JsonArray specsForAgent() {
+        final JsonArray array = new JsonArray();
+        for (final Tool tool : tools) {
+            if (HIDDEN_FROM_AGENT.contains(tool.name())) {
+                continue;
+            }
+            array.add(buildSpec(tool));
+        }
+        return array;
+    }
+
+    /** Builds one OpenAI function-tool spec from a Tool. */
+    private JsonObject buildSpec(final Tool tool) {
+        final JsonObject spec = new JsonObject();
+        spec.addProperty("type", "function");
+        final JsonObject function = new JsonObject();
+        function.addProperty("name", tool.name());
+        function.addProperty("description", tool.description());
+        function.add("parameters", tool.parameters());
+        spec.add("function", function);
+        return spec;
+    }
+
+    /**
+     * Tools hidden from the conscious agent (A) on a normal turn — these are B/C territory (memory
+     * and knowledge maintenance) or dev-only. They remain registered so B/C and the compaction loop
+     * can still invoke them; they're just not offered to A as choices.
+     */
+    private static final java.util.Set<String> HIDDEN_FROM_AGENT = java.util.Set.of(
+        // Memory tools — B is the gatekeeper, C consolidates; A only uses what B hands it.
+        "recall_memory", "save_memory",
+        // Knowledge-base tools — B maintains world knowledge; A gets summaries, not queries.
+        "explored_lattice", "world_knowledge", "region",
+        // Self-description — redundant with the compact passive state + B's briefing.
+        "describe_self",
+        // Dev-only / overlaps with plan — not part of A's normal action vocabulary.
+        "run_command", "set_job"
+        // NOTE: find_resource and cave_explore are NOT hidden — they're action-oriented discovery
+        // tools ("go find wood", "explore this cave") that fit A's role as the actor, not librarian.
+        // A needs them to actively scout for resources/trees rather than only perceiving its
+        // immediate surroundings.
+    );
+
+    /**
+     * Stops the linked NpcMob brain's active path so the NPC stands still while performing a
+     * world-mutating action (mining, attacking). Without this, a path started by a previous move
+     * keeps executing during the action, making the NPC walk away from its target — the "drift"
+     * bug where it mined a log but kept walking away from the tree. Must run on the server thread
+     * (it touches entity/navigation state); callers wrap it in {@link #onServerThread}.
+     */
+    private void stopBrainNavigationForAction() {
+        final NpcMob brain = findNpcMobForNpc();
+        if (brain != null && brain.getNavigation() != null) {
+            brain.getNavigation().stop();
+        }
     }
 
     /** Executes a tool by name with JSON arguments, returning the result string. */
@@ -166,11 +240,20 @@ public final class NpcToolRegistry {
                     final JsonObject args = argumentsJson == null || argumentsJson.isEmpty()
                         ? new JsonObject()
                         : JsonParser.parseString(argumentsJson).getAsJsonObject();
-                    if (tool instanceof TimedMiningTool miningTool) {
+                    // Action tools (mining, attacking) require the NPC to stand still. Stop any
+                    // in-progress pathfinding first so the brain doesn't keep walking during the
+                    // action (the drift bug). Run on the server thread to stay thread-safe.
+                    if (tool instanceof TimedTool || "attack".equals(tool.name())) {
+                        onServerThread(() -> {
+                            stopBrainNavigationForAction();
+                            return null;
+                        });
+                    }
+                    if (tool instanceof TimedTool timedTool) {
                         final CompletableFuture<String> completion =
-                            onServerThread(() -> miningTool.executeAsync(args));
+                            onServerThread(() -> timedTool.executeAsync(args));
                         if (server != null && server.isSameThread()) {
-                            return "Mining animation started; the result will be available after it finishes.";
+                            return tool.name() + " started; the result will be available after it finishes.";
                         }
                         try {
                             return completion.get();
@@ -182,7 +265,7 @@ public final class NpcToolRegistry {
                             throw new RuntimeException(cause != null ? cause : e);
                         } catch (final InterruptedException e) {
                             Thread.currentThread().interrupt();
-                            throw new RuntimeException("Interrupted while waiting for mining to finish", e);
+                            throw new RuntimeException("Interrupted while waiting for " + tool.name() + " to finish", e);
                         }
                     }
                     // Run the tool on the SERVER THREAD. Many tools mutate the world (break/place
@@ -1138,7 +1221,7 @@ public final class NpcToolRegistry {
         }
     }
 
-    private final class MineBlockTool implements TimedMiningTool {
+    private final class MineBlockTool implements TimedTool {
         @Override
         public String name() {
             return "mine_block";
@@ -1146,9 +1229,13 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Mine one visible block and collect its drops. Face the block and walk to a safe nearby "
-                + "position first if it is more than one block horizontally away. You can target the block "
-                + "in front, left, right, above, below, or give its coordinates. To climb a one-block step, "
+            return "Mine ONE specific visible block and collect its drops. STRONGLY DISCOURAGED for "
+                + "resource gathering — use the 'gather' tool for anything resource-oriented (wood, coal, "
+                + "iron, stone, etc.); it queues and mines many blocks automatically. Only use mine_block "
+                + "when you absolutely need a single targeted block (clearing one obstacle, precise work, "
+                + "a specific block by coordinates). This tool auto-walks you next to the block and looks "
+                + "at it before mining, so you just target it. You can target the block in front, left, "
+                + "right, above, below, or give its coordinates. To climb a one-block step, "
                 + "keep the raised support block intact, clear the two blocks above it for headroom, then jump "
                 + "onto it. The up direction mines only the single block directly above your feet; use coordinates "
                 + "for the second clearance block. Blocks recorded in your own structure are protected; set "
@@ -1466,6 +1553,19 @@ public final class NpcToolRegistry {
         private static final int REQUIRED_BLOCKS = 71;
         private static final double MAX_SITE_DISTANCE = 12.0D;
 
+        // ---- Tiered shelter templates ----
+        // Tier 1 (starter): 5x5, rough materials (dirt/cobble/whatever's available).
+        // Tier 2 (house):   5x5, wood or stone.
+        // Tier 3 (fancy):   7x7, bricks / chiseled stone brick.
+        // Each tier lists preferred materials in priority order; the tool uses the first one the NPC
+        // actually has (auto-fallback), so a "wood" house still gets built if the NPC only has stone.
+        private static final int TIER1_WIDTH = 5;
+        private static final int TIER2_WIDTH = 5;
+        private static final int TIER3_WIDTH = 7;
+        private static final String[] TIER1_MATERIALS = {"dirt", "cobblestone", "oak_planks", "stone"};
+        private static final String[] TIER2_MATERIALS = {"oak_planks", "stone", "cobblestone", "spruce_planks"};
+        private static final String[] TIER3_MATERIALS = {"bricks", "chiseled_stone_bricks", "stone_bricks", "oak_planks"};
+
         @Override
         public String name() {
             return "build_shelter";
@@ -1473,35 +1573,47 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Build one deterministic 5x5 starter shelter from a solid, non-falling block in your inventory. "
-                + "It has a 3-block-high perimeter, a 1-block-wide 2-block-high doorway on the north (minimum-Z) "
-                + "side, a flat roof, and uses the natural ground as its floor: 71 blocks total. Provide block "
-                + "(registry id) and x,y,z for the minimum-X/minimum-Z corner at standing floor height. "
-                + "The whole footprint must be flat, dry, clear, loaded, and nearby. The tool validates the full "
-                + "site and material count before changing anything, then records the structure for repair and "
-                + "protection from accidental mining. Use this instead of placing a house block by block.";
+            return "Build a shelter in ONE automated call — it prepares the site (flattens/clears the "
+                + "footprint: removes plants, snow, water, loose blocks; fills foundation holes) AND builds "
+                + "it, so you don't clear the ground manually first. Choose a TIER for the house style: "
+                + "tier 1 = starter hut (5x5, dirt/cobble — whatever you have), tier 2 = proper house "
+                + "(5x5, wood or stone), tier 3 = fancy house (7x7, bricks/chiseled stone brick). The tier "
+                + "auto-picks the best material you actually have (falls back if you lack the preferred one). "
+                + "Provide tier (1-3) and x,y,z for the minimum-X/minimum-Z corner at standing floor height. "
+                + "Alternatively, provide an explicit `block` id instead of a tier for full control. Must be "
+                + "within 12 blocks of the site, on stable non-falling material, with enough blocks in your "
+                + "inventory. Records the structure for repair/protection. Use this instead of placing a house "
+                + "block by block.";
         }
 
         @Override
         public JsonObject parameters() {
             final JsonObject properties = new JsonObject();
+            final JsonObject tier = new JsonObject();
+            tier.addProperty("type", "integer");
+            tier.addProperty("description",
+                "Shelter tier: 1 = starter hut (5x5, dirt/cobble), 2 = house (5x5, wood/stone), "
+                + "3 = fancy house (7x7, bricks/chiseled stone brick). Auto-picks the best material you have. "
+                + "Omit if providing an explicit block instead.");
+            properties.add("tier", tier);
             final JsonObject block = new JsonObject();
             block.addProperty("type", "string");
-            block.addProperty("description", "A full-collision non-falling block id, such as minecraft:oak_planks or minecraft:sandstone.");
+            block.addProperty("description",
+                "Optional explicit block id (e.g. minecraft:oak_planks) instead of a tier, for full control.");
             properties.add("block", block);
             for (final String coordinate : new String[] {"x", "y", "z"}) {
                 final JsonObject property = new JsonObject();
                 property.addProperty("type", "integer");
                 property.addProperty("description", coordinate.equals("y")
                     ? "Standing-floor height; the foundation surface must be at y-1."
-                    : "The minimum-" + coordinate.toUpperCase() + " coordinate of the 5x5 footprint.");
+                    : "The minimum-" + coordinate.toUpperCase() + " coordinate of the shelter footprint.");
                 properties.add(coordinate, property);
             }
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
             schema.add("properties", properties);
+            // Only x/y/z are strictly required; the material comes from either `tier` or `block`.
             final JsonArray required = new JsonArray();
-            required.add("block");
             required.add("x");
             required.add("y");
             required.add("z");
@@ -1511,16 +1623,36 @@ public final class NpcToolRegistry {
 
         @Override
         public String execute(final JsonObject arguments) {
-            final String blockArg = arguments.has("block") ? arguments.get("block").getAsString() : "";
-            final net.minecraft.resources.Identifier blockId = net.minecraft.resources.Identifier.tryParse(blockArg);
-            if (blockId == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(blockId)) {
-                return "Error: provide a valid block registry id, such as minecraft:oak_planks.";
+            // Tiered building: a `tier` parameter (1=starter dirt/cobble, 2=wood/stone house,
+            // 3=fancy brick/chiseled 7x7) picks the material AND footprint size automatically, using
+            // the best material the NPC actually has (auto-fallback). An explicit `block` can override
+            // the tier's material. Width comes from the tier (5x5 for tiers 1-2, 7x7 for tier 3).
+            int tier = arguments.has("tier") ? arguments.get("tier").getAsInt() : 0;
+            net.minecraft.world.level.block.Block block = null;
+            int width = WIDTH;
+            String blockArg;
+            if (tier >= 1 && tier <= 3) {
+                final TierResolution resolution = resolveTier(tier);
+                if (resolution == null) {
+                    return "Error: you don't have enough building materials for a tier-" + tier
+                        + " shelter. Gather some first (tier 1 needs dirt/cobble, tier 2 wood/stone, "
+                        + "tier 3 bricks/chiseled stone brick).";
+                }
+                block = resolution.block();
+                width = resolution.width();
+                blockArg = resolution.name();
+            } else {
+                // No tier: require an explicit block (legacy behavior).
+                blockArg = arguments.has("block") ? arguments.get("block").getAsString() : "";
+                final net.minecraft.resources.Identifier blockId = net.minecraft.resources.Identifier.tryParse(blockArg);
+                if (blockId == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(blockId)) {
+                    return "Error: provide a `tier` (1-3) OR a valid `block` registry id such as minecraft:oak_planks.";
+                }
+                block = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId);
             }
             if (!arguments.has("x") || !arguments.has("y") || !arguments.has("z")) {
                 return "Error: provide all of x, y, and z for the shelter's minimum-X/minimum-Z corner and floor height.";
             }
-            final net.minecraft.world.level.block.Block block =
-                net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId);
             if (block instanceof net.minecraft.world.level.block.FallingBlock) {
                 return "Unsafe shelter material: sand, gravel, concrete powder, and other falling blocks can collapse. "
                     + "Use a stable full block such as sandstone or planks.";
@@ -1533,6 +1665,14 @@ public final class NpcToolRegistry {
             if (npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(center)) > MAX_SITE_DISTANCE) {
                 return "The shelter site is too far away. Move within 12 blocks of its center before building.";
             }
+
+            // AUTOMATED SITE PREP: flatten/clear the 5x5 footprint BEFORE validation, so the NPC can
+            // build a shelter in one call without manually clearing the ground first. Removes plants,
+            // snow, water, and loose blocks; fills holes in the foundation; clears the interior/doorway.
+            final String prepResult = prepareShelterSite(level, origin, block, width);
+            if (prepResult != null) {
+                return prepResult;
+            }
             final int minBuildY = level.dimensionType().minY();
             final int maxBuildY = minBuildY + level.dimensionType().height();
             if (origin.getY() <= minBuildY || origin.getY() + ROOF_Y >= maxBuildY) {
@@ -1544,17 +1684,16 @@ public final class NpcToolRegistry {
                 return "Unsafe shelter material: choose a full-collision solid block, not slabs, stairs, plants, or decorative blocks.";
             }
 
-            final java.util.List<net.minecraft.core.BlockPos> targets = shelterPositions(origin);
-            if (targets.size() != REQUIRED_BLOCKS) {
-                return "Internal shelter template error: expected " + REQUIRED_BLOCKS
-                    + " positions but generated " + targets.size() + ". No blocks were placed.";
+            final java.util.List<net.minecraft.core.BlockPos> targets = shelterPositions(origin, width);
+            if (targets.isEmpty()) {
+                return "Internal shelter template error: no positions generated. No blocks were placed.";
             }
             final com.example.aiplayer.Region protectedRegions =
                 server == null ? null : com.example.aiplayer.Region.load(server);
             int alreadyPresent = 0;
             int needed = 0;
-            for (int dx = 0; dx < WIDTH; dx++) {
-                for (int dz = 0; dz < WIDTH; dz++) {
+            for (int dx = 0; dx < width; dx++) {
+                for (int dz = 0; dz < width; dz++) {
                     final net.minecraft.core.BlockPos support = origin.offset(dx, -1, dz);
                     if (!level.hasChunkAt(support)) {
                         return "The shelter site is not fully loaded. Choose a nearby loaded flat area.";
@@ -1562,13 +1701,13 @@ public final class NpcToolRegistry {
                     final net.minecraft.world.level.block.state.BlockState supportState = level.getBlockState(support);
                     if (!supportState.getFluidState().isEmpty()
                             || !hasFullCollision(level, support, supportState)) {
-                        return "The shelter site must have dry, full-block ground across the entire 5x5 footprint. "
+                        return "The shelter site must have dry, full-block ground across the entire footprint. "
                             + "Choose a flatter, supported area.";
                     }
                 }
             }
-            for (int dx = 1; dx < WIDTH - 1; dx++) {
-                for (int dz = 1; dz < WIDTH - 1; dz++) {
+            for (int dx = 1; dx < width - 1; dx++) {
+                for (int dz = 1; dz < width - 1; dz++) {
                     for (int dy = 0; dy < WALL_HEIGHT; dy++) {
                         final net.minecraft.core.BlockPos interior = origin.offset(dx, dy, dz);
                         if (!level.hasChunkAt(interior)) {
@@ -1584,7 +1723,7 @@ public final class NpcToolRegistry {
                 }
             }
             for (int dy = 0; dy < 2; dy++) {
-                final net.minecraft.core.BlockPos doorway = origin.offset(WIDTH / 2, dy, 0);
+                final net.minecraft.core.BlockPos doorway = origin.offset(width / 2, dy, 0);
                 if (!level.hasChunkAt(doorway)) {
                     return "The shelter site is not fully loaded. Choose a nearby loaded flat area.";
                 }
@@ -1647,7 +1786,7 @@ public final class NpcToolRegistry {
                 if (!level.setBlock(target, desiredState, 3, 512)) {
                     for (final net.minecraft.core.BlockPos recorded : targets) {
                         if (level.getBlockState(recorded).is(block)) {
-                            blueprint.setBlock(recorded, blockId.toString());
+                            blueprint.setBlock(recorded, net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).toString());
                         }
                     }
                     final boolean saved = NpcBlueprint.save(activeServer, npc.getUUID(), blueprint);
@@ -1661,7 +1800,7 @@ public final class NpcToolRegistry {
                 if (!consumeBlockItem(block)) {
                     for (final net.minecraft.core.BlockPos recorded : targets) {
                         if (level.getBlockState(recorded).is(block)) {
-                            blueprint.setBlock(recorded, blockId.toString());
+                            blueprint.setBlock(recorded, net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).toString());
                         }
                     }
                     final boolean saved = NpcBlueprint.save(activeServer, npc.getUUID(), blueprint);
@@ -1682,7 +1821,7 @@ public final class NpcToolRegistry {
                 if (!level.getBlockState(target).is(block)) {
                     for (final net.minecraft.core.BlockPos recorded : targets) {
                         if (level.getBlockState(recorded).is(block)) {
-                            blueprint.setBlock(recorded, blockId.toString());
+                            blueprint.setBlock(recorded, net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).toString());
                         }
                     }
                     final boolean saved = NpcBlueprint.save(activeServer, npc.getUUID(), blueprint);
@@ -1691,7 +1830,7 @@ public final class NpcToolRegistry {
                         + (saved ? "were recorded; " : "could not be recorded; ")
                         + "inspect the site and retry build_shelter.";
                 }
-                blueprint.setBlock(target, blockId.toString());
+                blueprint.setBlock(target, net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).toString());
             }
 
             if (!NpcBlueprint.save(activeServer, npc.getUUID(), blueprint)) {
@@ -1704,28 +1843,132 @@ public final class NpcToolRegistry {
             }
             NpcFileStorage.save(activeServer, npc);
             return "Shelter complete and verified at (" + origin.getX() + ", " + origin.getY() + ", "
-                + origin.getZ() + "): " + REQUIRED_BLOCKS + "-block template, placed " + placed
+                + origin.getZ() + "): " + targets.size() + "-block " + width + "x" + width
+                + " template (" + blockArg + "), placed " + placed
                 + " and reused " + alreadyPresent + " matching block(s). The build is saved for repair and protected from accidental mining.";
+        }
+
+        /**
+         * AUTOMATED SITE PREP: flatten and clear the 5x5 shelter footprint so the build can proceed in
+         * one call (no manual ground-clearing needed). For each column in the footprint:
+         * - Remove non-solid/loose blocks above the foundation level (plants, snow, torches, etc.)
+         * - Remove water/lava in the build space
+         * - Fill holes in the foundation with the shelter's building block (so the ground is solid)
+         * - Clear the interior and doorway space
+         * Returns null on success, or an error string if the site can't be prepared (e.g. not enough
+         * blocks to fill, protected territory).
+         */
+        private String prepareShelterSite(final net.minecraft.world.level.Level level,
+                                          final net.minecraft.core.BlockPos origin,
+                                          final net.minecraft.world.level.block.Block shelterBlock,
+                                          final int footprintWidth) {
+            final com.example.aiplayer.Region protectedRegions =
+                server == null ? null : com.example.aiplayer.Region.load(server);
+            // 1. Clear obstacles above the foundation across the footprint (plants, snow, fluids, etc.)
+            //    and fill foundation holes. The foundation is at origin.y - 1; build space is origin.y
+            //    up to origin.y + WALL_HEIGHT + ROOF_Y.
+            for (int dx = 0; dx < footprintWidth; dx++) {
+                for (int dz = 0; dz < footprintWidth; dz++) {
+                    final net.minecraft.core.BlockPos support = origin.offset(dx, -1, dz);
+                    if (!level.hasChunkAt(support)) {
+                        return "The shelter site is not fully loaded. Choose a nearby loaded area.";
+                    }
+                    final String owner = protectedRegions == null
+                        ? NpcManager.getTerritoryOwner(level, support, npc.getUUID())
+                        : NpcManager.getTerritoryOwner(level, support, npc.getUUID(), protectedRegions);
+                    if (owner != null) {
+                        return "Blocked: the shelter site overlaps " + owner + "'s territory. Choose another site.";
+                    }
+                    // Fill foundation holes with the shelter block (so the ground is solid & dry).
+                    final net.minecraft.world.level.block.state.BlockState supportState = level.getBlockState(support);
+                    if (!supportState.getFluidState().isEmpty()
+                            || !hasFullCollision(level, support, supportState)) {
+                        // Remove any fluid, then place the shelter block as foundation fill.
+                        level.removeBlock(support, false);
+                        level.setBlock(support, shelterBlock.defaultBlockState(), 3);
+                    }
+                    // Clear loose/obstructing blocks in the build space above this column (interior +
+                    // wall/roof area). Keep the foundation (support) intact.
+                    for (int dy = 0; dy <= WALL_HEIGHT + ROOF_Y; dy++) {
+                        final net.minecraft.core.BlockPos above = origin.offset(dx, dy, dz);
+                        if (!level.hasChunkAt(above)) {
+                            continue;
+                        }
+                        final net.minecraft.world.level.block.state.BlockState aboveState = level.getBlockState(above);
+                        if (aboveState.isAir()) {
+                            continue;
+                        }
+                        // Don't remove the shelter's own blocks (already built) or bedrock-level solids
+                        // that are part of the natural ground we want to keep as foundation.
+                        // Remove fluids, plants, snow, and other non-structural blocks.
+                        if (!aboveState.getFluidState().isEmpty()
+                                || aboveState.is(net.minecraft.tags.BlockTags.LEAVES)
+                                || aboveState.is(net.minecraft.tags.BlockTags.SNOW)
+                                || !aboveState.getCollisionShape(level, above).isEmpty()
+                                   && isRemovableObstruction(aboveState)) {
+                            level.removeBlock(above, false);
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        /** True if a block in the build space is a loose/obstructing block we can safely remove to prep the site. */
+        private boolean isRemovableObstruction(final net.minecraft.world.level.block.state.BlockState state) {
+            // Remove plants, flowers, crops, snow layers, torches, signs, etc. — anything that isn't a
+            // solid structural block we'd want to keep. Keep it conservative: only remove clearly
+            // non-structural blocks.
+            final net.minecraft.world.level.block.Block block = state.getBlock();
+            return block instanceof net.minecraft.world.level.block.FlowerBlock
+                || block instanceof net.minecraft.world.level.block.TallFlowerBlock
+                || block instanceof net.minecraft.world.level.block.SeaPickleBlock
+                || block instanceof net.minecraft.world.level.block.CropBlock
+                || block instanceof net.minecraft.world.level.block.SnowLayerBlock
+                || block instanceof net.minecraft.world.level.block.TorchBlock
+                || block instanceof net.minecraft.world.level.block.StandingSignBlock
+                || block instanceof net.minecraft.world.level.block.WallSignBlock
+                || block instanceof net.minecraft.world.level.block.FenceGateBlock
+                || block instanceof net.minecraft.world.level.block.LadderBlock
+                || block instanceof net.minecraft.world.level.block.VineBlock
+                || block instanceof net.minecraft.world.level.block.GlowLichenBlock
+                || block == net.minecraft.world.level.block.Blocks.DEAD_BUSH
+                || block == net.minecraft.world.level.block.Blocks.LILY_PAD
+                || block == net.minecraft.world.level.block.Blocks.LILY_OF_THE_VALLEY;
         }
 
         private java.util.List<net.minecraft.core.BlockPos> shelterPositions(
                 final net.minecraft.core.BlockPos origin) {
             final java.util.List<net.minecraft.core.BlockPos> positions = new java.util.ArrayList<>(REQUIRED_BLOCKS);
-            for (int dx = 0; dx < WIDTH; dx++) {
-                for (int dz = 0; dz < WIDTH; dz++) {
-                    if (dx != 0 && dx != WIDTH - 1 && dz != 0 && dz != WIDTH - 1) {
+            return shelterPositions(origin, WIDTH);
+        }
+
+        /**
+         * Generates the shelter block positions for a given footprint width (5 = starter, 7 = fancy).
+         * Perimeter walls (WALL_HEIGHT tall) with a 2-block-high doorway centered on the north side,
+         * plus a flat roof. Generalized from the original fixed 5x5 so tiers can use bigger footprints.
+         */
+        private java.util.List<net.minecraft.core.BlockPos> shelterPositions(
+                final net.minecraft.core.BlockPos origin, final int width) {
+            final java.util.List<net.minecraft.core.BlockPos> positions = new java.util.ArrayList<>();
+            for (int dx = 0; dx < width; dx++) {
+                for (int dz = 0; dz < width; dz++) {
+                    // Only the perimeter (walls), not the interior.
+                    if (dx != 0 && dx != width - 1 && dz != 0 && dz != width - 1) {
                         continue;
                     }
                     for (int dy = 0; dy < WALL_HEIGHT; dy++) {
-                        if (dz == 0 && dx == WIDTH / 2 && dy < 2) {
+                        // Doorway: 2 blocks high, centered on the north (min-Z) side.
+                        if (dz == 0 && dx == width / 2 && dy < 2) {
                             continue;
                         }
                         positions.add(origin.offset(dx, dy, dz));
                     }
                 }
             }
-            for (int dx = 0; dx < WIDTH; dx++) {
-                for (int dz = 0; dz < WIDTH; dz++) {
+            // Flat roof across the whole footprint.
+            for (int dx = 0; dx < width; dx++) {
+                for (int dz = 0; dz < width; dz++) {
                     positions.add(origin.offset(dx, ROOF_Y, dz));
                 }
             }
@@ -1756,6 +1999,42 @@ public final class NpcToolRegistry {
             }
             return count;
         }
+
+        /**
+         * Resolves a tier to its footprint width and the best available material (auto-fallback: the
+         * first preferred material the NPC actually has in useful quantity). Returns null if the NPC
+         * has none of the tier's materials. Width: tier 1/2 = 5x5, tier 3 = 7x7.
+         */
+        private TierResolution resolveTier(final int tier) {
+            final String[] materials;
+            final int width;
+            switch (tier) {
+                case 1 -> { materials = TIER1_MATERIALS; width = TIER1_WIDTH; }
+                case 2 -> { materials = TIER2_MATERIALS; width = TIER2_WIDTH; }
+                case 3 -> { materials = TIER3_MATERIALS; width = TIER3_WIDTH; }
+                default -> { return null; }
+            }
+            // Auto-fallback: pick the first material the NPC has at least ~20 of (enough to build with).
+            for (final String matName : materials) {
+                final net.minecraft.resources.Identifier id =
+                    net.minecraft.resources.Identifier.tryParse("minecraft:" + matName);
+                if (id == null) {
+                    continue;
+                }
+                final net.minecraft.world.level.block.Block block =
+                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(id);
+                if (block == null || block instanceof net.minecraft.world.level.block.FallingBlock) {
+                    continue;
+                }
+                if (countBlockItems(block) >= 20) {
+                    return new TierResolution(block, width, matName);
+                }
+            }
+            return null;
+        }
+
+        /** A resolved tier: the chosen material block, footprint width, and material name. */
+        private record TierResolution(net.minecraft.world.level.block.Block block, int width, String name) {}
 
         private boolean consumeBlockItem(final net.minecraft.world.level.block.Block block) {
             for (int slot = 0; slot < NpcData.INVENTORY_SIZE; slot++) {
@@ -1859,7 +2138,7 @@ public final class NpcToolRegistry {
      * NPC relocates itself — e.g. to step back from a ledge, walk to a tree to gather wood, or reach
      * a build site. Without this the NPC could mine/place/eat but could not walk anywhere.
      */
-    private final class MoveTool implements Tool {
+    private final class MoveTool implements TimedTool {
         @Override
         public String name() {
             return "move";
@@ -1867,9 +2146,11 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Walk or turn. Walking is asynchronous: the result reports your destination, not "
-                + "arrival. Wait for the movement to finish and check perceive before choosing another "
-                + "move. Use replace_target=true only when you intend to change an active route.";
+            return "Walk or turn. Walking is SYNCHRONOUS: this call blocks until you arrive at the "
+                + "destination (or it times out), so the next action runs only after you've gotten there. "
+                + "You can move up to 128 blocks (8 chunks) in one call — if you see a resource (wood, "
+                + "ore) in the distance, move a LONG way toward it in one move rather than hopping a few "
+                + "blocks at a time. Use replace_target=true only when you intend to change an active route.";
         }
 
         @Override
@@ -1931,6 +2212,24 @@ public final class NpcToolRegistry {
 
         @Override
         public String execute(final JsonObject arguments) {
+            // Synchronous fallback (e.g. if called directly on the server thread): run the async
+            // version and block until it completes.
+            try {
+                return executeAsync(arguments).get();
+            } catch (final java.util.concurrent.ExecutionException e) {
+                final Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new RuntimeException(cause != null ? cause : e);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted while waiting for move to finish", e);
+            }
+        }
+
+        @Override
+        public CompletableFuture<String> executeAsync(final JsonObject arguments) {
             final String walk = arguments.has("walk") ? arguments.get("walk").getAsString().toLowerCase() : "";
             final String turn = arguments.has("turn") ? arguments.get("turn").getAsString().toLowerCase() : "";
             final int steps = arguments.has("steps") ? Math.max(1, Math.min(8, arguments.get("steps").getAsInt())) : 1;
@@ -1941,8 +2240,9 @@ public final class NpcToolRegistry {
             final boolean replaceTarget = arguments.has("replace_target") && arguments.get("replace_target").getAsBoolean();
 
             if (walk.isEmpty() && turn.isEmpty() && !hasDestination) {
-                return "Error: provide at least one of 'walk' (forward/backward/left/right), 'turn' "
-                    + "(north/south/east/west), or a destination (to_x, to_y, to_z).";
+                return CompletableFuture.completedFuture(
+                    "Error: provide at least one of 'walk' (forward/backward/left/right), 'turn' "
+                    + "(north/south/east/west), or a destination (to_x, to_y, to_z).");
             }
 
             // Turn to face a compass direction first (if requested).
@@ -1960,12 +2260,13 @@ public final class NpcToolRegistry {
             }
 
             final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
-            if ((!walk.isEmpty() || hasDestination) && state == null) {
-                return "Error: movement state is unavailable; no walk was started.";
-            }
+            // The brain (NpcMob) pathfinding does NOT need NpcState — only the legacy hand-rolled
+            // fallback does. So we must NOT error out here when state is null but a brain exists;
+            // doing so broke LLM-directed moves ("movement state is unavailable") while autonomous
+            // movement kept working. The state-null error is deferred to the legacy fallback below.
             if (walk.isEmpty() && !hasDestination) {
-                return "Turned to face " + npc.getDirection().getName() + " at "
-                    + npc.blockPosition().toShortString() + ".";
+                return CompletableFuture.completedFuture("Turned to face " + npc.getDirection().getName()
+                    + " at " + npc.blockPosition().toShortString() + ".");
             }
 
             // Point-to-point travel: walk to an absolute destination (anywhere within ~8 chunks).
@@ -1975,45 +2276,55 @@ public final class NpcToolRegistry {
                 final int destY = arguments.has("to_y") ? arguments.get("to_y").getAsInt() : npc.blockPosition().getY();
                 final net.minecraft.core.BlockPos dest = new net.minecraft.core.BlockPos(
                     arguments.get("to_x").getAsInt(), destY, arguments.get("to_z").getAsInt());
-                if (state.walkTarget != null && !replaceTarget) {
+                if (state != null && state.walkTarget != null && !replaceTarget) {
                     return movementInProgress(state);
                 }
                 final double distance = npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(dest));
                 if (distance > 128) {
-                    return "That destination (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
-                        + ") is too far away (over 8 chunks). Pick something closer.";
+                    return CompletableFuture.completedFuture(
+                        "That destination (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
+                        + ") is too far away (over 8 chunks). Pick something closer.");
                 }
 
-                // Try the new dual-entity navigation first.
-                final NpcMob brain = findNpcMobForNpc();
-                if (brain != null) {
-                    // Stop any existing path before starting a new one.
-                    brain.getNavigation().stop();
-                    final boolean pathStarted = brain.getNavigation().moveTo(
-                        dest.getX() + 0.5, dest.getY() + 0.5, dest.getZ() + 0.5, 1.0);
-                    final net.minecraft.world.level.pathfinder.Path path = brain.getNavigation().getPath();
-                    LOGGER.info("[AI move] brain={} brainPos={} dest={} pathStarted={} pathFound={} pathNodes={}",
-                        brain.getUUID(), brain.blockPosition().toShortString(), dest.toShortString(),
-                        pathStarted, path != null, path == null ? 0 : path.getNodeCount());
-                    if (pathStarted) {
-                        // Face the destination.
-                        final float yaw = (float) (Math.toDegrees(
-                            Math.atan2(-(dest.getX() - npc.getX()), -(dest.getZ() - npc.getZ()))));
-                        npc.setYRot(yaw);
-                        npc.setYBodyRot(yaw);
-                        npc.setYHeadRot(yaw);
-                        return "Started walking toward (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
-                            + ") from " + npc.blockPosition().toShortString()
-                            + " using built-in pathfinding. This is not arrival; check perceive "
-                            + "before giving another move.";
+                // Synchronous walk via the brain's built-in pathfinding: start the path and return a
+                // future that completes on arrival (or timeout), so the next action waits for the walk.
+                NpcMob brain = findNpcMobForNpc();
+                // SELF-HEAL: if the brain (or state) is missing, try to restore it on the fly rather
+                // than failing. This recovers the NPC from intermittent brain/state loss instead of
+                // getting stuck with "movement state is unavailable".
+                if (brain == null && npc.level() instanceof net.minecraft.server.level.ServerLevel sl) {
+                    NpcManager.ensureBrainAndState(sl, npc);
+                    brain = findNpcMobForNpc();
+                    if (brain != null) {
+                        LOGGER.info("[AI move] Self-healed missing brain for NPC {} — resuming move.",
+                            npc.getUUID());
                     }
-                    // Pathfinding failed — fall through to the legacy system below.
-                } else {
-                    LOGGER.warn("[AI move] No NpcMob brain found for NPC {} — falling back to legacy movement.",
-                        npc.getUUID());
                 }
+                if (brain != null) {
+                    // Face the destination.
+                    final float yaw = (float) (Math.toDegrees(
+                        Math.atan2(-(dest.getX() - npc.getX()), -(dest.getZ() - npc.getZ()))));
+                    npc.setYRot(yaw);
+                    npc.setYBodyRot(yaw);
+                    npc.setYHeadRot(yaw);
+                    final CompletableFuture<String> destWalk = NpcManager.startSyncWalk(
+                        (net.minecraft.server.level.ServerLevel) npc.level(), npc, brain, dest);
+                    return destWalk.thenApply(result -> "Walked toward (" + dest.getX() + ", " + dest.getY()
+                        + ", " + dest.getZ() + ") from " + npc.blockPosition().toShortString()
+                        + ". " + result);
+                }
+                // DIAGNOSTIC: log exactly what's missing when the move can't proceed, so we can pinpoint
+                // intermittent brain/state loss instead of guessing.
+                LOGGER.warn("[AI move] No brain for NPC {} after self-heal attempt. state={} brainFound={} pos={}",
+                    npc.getUUID(), NpcManager.getState(npc.getUUID()) != null,
+                    findNpcMobForNpc() != null, npc.blockPosition().toShortString());
 
-                // Legacy fallback: hand-rolled route system.
+                // Legacy fallback: hand-rolled route system. This path NEEDS NpcState; if it's null
+                // (and no brain was available to handle the move), report the real error here.
+                if (state == null) {
+                    return CompletableFuture.completedFuture(
+                        "Error: movement state is unavailable; no walk was started.");
+                }
                 final net.minecraft.world.phys.Vec3 target = net.minecraft.world.phys.Vec3.atCenterOf(dest);
                 final boolean crossesWater = !throughWater && NpcManager.pathCrossesWater(npc, target);
                 final boolean blockedByTerrain = NpcManager.pathCrossesBlockCollision(npc, target);
@@ -2021,8 +2332,9 @@ public final class NpcToolRegistry {
                 final java.util.List<net.minecraft.world.phys.Vec3> route =
                     needsRoute ? NpcManager.findDryRoute(npc, target) : null;
                 if (needsRoute && route == null) {
-                    return "No safe supported route to that destination: the direct path crosses water or a solid obstacle. "
-                        + "Do not repeat this destination; inspect perceive and choose a reachable waypoint.";
+                    return CompletableFuture.completedFuture(
+                        "No safe supported route to that destination: the direct path crosses water or a solid obstacle. "
+                        + "Do not repeat this destination; inspect perceive and choose a reachable waypoint.");
                 }
                 state.walkTarget = target;
                 state.walkWaterWaypoints.clear();
@@ -2039,9 +2351,10 @@ public final class NpcToolRegistry {
                 npc.setYRot(yaw);
                 npc.setYBodyRot(yaw);
                 npc.setYHeadRot(yaw);
-                return "Started walking toward (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
+                return CompletableFuture.completedFuture(
+                    "Started walking toward (" + dest.getX() + ", " + dest.getY() + ", " + dest.getZ()
                     + ") from " + npc.blockPosition().toShortString() + ". This is not arrival; check perceive "
-                    + "before giving another move.";
+                    + "before giving another move.");
             }
 
             // Walk in the requested direction relative to where the NPC now faces. The target is
@@ -2058,34 +2371,36 @@ public final class NpcToolRegistry {
                     default -> facing; // forward
                 };
                 final net.minecraft.core.BlockPos target = npc.blockPosition().relative(walkDir, steps);
-                if (state.walkTarget != null && !replaceTarget) {
+                if (state != null && state.walkTarget != null && !replaceTarget) {
                     return movementInProgress(state);
                 }
 
-                final NpcMob brain = findNpcMobForNpc();
+                NpcMob brain = findNpcMobForNpc();
+                // SELF-HEAL: restore a missing brain/state on the fly rather than failing.
+                if (brain == null && npc.level() instanceof net.minecraft.server.level.ServerLevel sl) {
+                    NpcManager.ensureBrainAndState(sl, npc);
+                    brain = findNpcMobForNpc();
+                }
                 if (brain != null) {
-                    brain.getNavigation().stop();
-                    final boolean pathStarted = brain.getNavigation().moveTo(
-                        target.getX() + 0.5, target.getY() + 0.5, target.getZ() + 0.5, 1.0);
-                    LOGGER.info("[AI move] direction walk={} steps={} brainPos={} target={} pathStarted={}",
-                        walk, steps, brain.blockPosition().toShortString(), target.toShortString(), pathStarted);
-                    if (pathStarted) {
-                        final float yaw = (float) (Math.toDegrees(
-                            Math.atan2(-(target.getX() - npc.getX()), -(target.getZ() - npc.getZ()))));
-                        npc.setYRot(yaw);
-                        npc.setYBodyRot(yaw);
-                        npc.setYHeadRot(yaw);
-                        return "Started walking " + walk + " " + steps + " toward ("
-                            + target.getX() + ", " + target.getY() + ", " + target.getZ()
-                            + ") from " + npc.blockPosition().toShortString()
-                            + " using built-in pathfinding. This is not arrival; check perceive "
-                            + "before giving another move.";
-                    }
-                    return "Could not start a path for that " + walk + " move from "
-                        + npc.blockPosition().toShortString() + ". The target may be unreachable.";
+                    final float yaw = (float) (Math.toDegrees(
+                        Math.atan2(-(target.getX() - npc.getX()), -(target.getZ() - npc.getZ()))));
+                    npc.setYRot(yaw);
+                    npc.setYBodyRot(yaw);
+                    npc.setYHeadRot(yaw);
+                    // Synchronous walk: return a future that completes on arrival (or timeout).
+                    final CompletableFuture<String> walkFuture = NpcManager.startSyncWalk(
+                        (net.minecraft.server.level.ServerLevel) npc.level(), npc, brain, target);
+                    return walkFuture.thenApply(result -> "Walked " + walk + " " + steps + " toward ("
+                        + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                        + ") from " + npc.blockPosition().toShortString() + ". " + result);
                 }
 
-                // No brain entity: fall back to the legacy route system.
+                // No brain entity: fall back to the legacy route system. This path NEEDS NpcState;
+                // if it's null (and no brain was available), report the real error here.
+                if (state == null) {
+                    return CompletableFuture.completedFuture(
+                        "Error: movement state is unavailable; no walk was started.");
+                }
                 final net.minecraft.world.phys.Vec3 targetCenter = net.minecraft.world.phys.Vec3.atCenterOf(target);
                 final boolean crossesWater = !throughWater && NpcManager.pathCrossesWater(npc, targetCenter);
                 final boolean blockedByTerrain = NpcManager.pathCrossesBlockCollision(npc, targetCenter);
@@ -2093,8 +2408,9 @@ public final class NpcToolRegistry {
                 final java.util.List<net.minecraft.world.phys.Vec3> route =
                     needsRoute ? NpcManager.findDryRoute(npc, targetCenter) : null;
                 if (needsRoute && route == null) {
-                    return "No safe supported route for that move: the direct path crosses water or a solid obstacle. "
-                        + "Do not repeat the same move; inspect perceive and choose a reachable waypoint.";
+                    return CompletableFuture.completedFuture(
+                        "No safe supported route for that move: the direct path crosses water or a solid obstacle. "
+                        + "Do not repeat the same move; inspect perceive and choose a reachable waypoint.");
                 }
                 state.walkTarget = targetCenter;
                 state.walkWaterWaypoints.clear();
@@ -2105,20 +2421,22 @@ public final class NpcToolRegistry {
                 state.walkStepsRemaining = Math.max((steps * 4) + 20,
                     route == null ? 0 : route.size() * 4 + 20);
                 state.walkTickCounter = 0;
-                return "Started walking toward (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
+                return CompletableFuture.completedFuture(
+                    "Started walking toward (" + target.getX() + ", " + target.getY() + ", " + target.getZ()
                     + ") from " + npc.blockPosition().toShortString() + ". This is not arrival; check perceive "
-                    + "before giving another move.";
+                    + "before giving another move.");
             }
 
-            return "Error: no movement was started.";
+            return CompletableFuture.completedFuture("Error: no movement was started.");
         }
 
-        private String movementInProgress(final NpcManager.NpcState state) {
+        private CompletableFuture<String> movementInProgress(final NpcManager.NpcState state) {
             final net.minecraft.core.BlockPos destination =
                 net.minecraft.core.BlockPos.containing(state.walkTarget);
-            return "Already walking toward (" + destination.getX() + ", " + destination.getY() + ", "
+            return CompletableFuture.completedFuture(
+                "Already walking toward (" + destination.getX() + ", " + destination.getY() + ", "
                 + destination.getZ() + "); you are currently at " + npc.blockPosition().toShortString()
-                + ". Wait and use perceive to check progress. Set replace_target=true only to change course.";
+                + ". Wait and use perceive to check progress. Set replace_target=true only to change course.");
         }
     }
 
@@ -4029,9 +4347,15 @@ public final class NpcToolRegistry {
             if (currentState != null && currentState.walkTarget != null) {
                 final double remaining = Math.hypot(currentState.walkTarget.x - npc.getX(),
                     currentState.walkTarget.z - npc.getZ());
-                if (remaining >= 0.3D) {
+                // Only treat as "still walking" if the NPC is ACTUALLY moving (has velocity) toward
+                // the target. A stale walkTarget (left over from the legacy movement system, while the
+                // synchronous brain-navigation walk is what's really in control) should NOT block mining.
+                final boolean actuallyMoving = npc.getDeltaMovement()
+                    .horizontalDistanceSqr() > 1.0E-4D;
+                if (remaining >= 0.3D && actuallyMoving) {
                     return "I'm still walking. Wait until I finish moving, then mine the block.";
                 }
+                // Clear the (possibly stale) legacy walk target so it doesn't linger.
                 npc.setPos(currentState.walkTarget.x, npc.getY(), currentState.walkTarget.z);
                 currentState.walkTarget = null;
                 currentState.walkWaterWaypoints.clear();
@@ -4757,6 +5081,25 @@ public final class NpcToolRegistry {
     private boolean hasLineOfSight(final net.minecraft.world.level.Level level,
                                    final net.minecraft.world.entity.Entity observer,
                                    final net.minecraft.core.BlockPos target) {
+        return hasLineOfSightInternal(level, observer, target, false);
+    }
+
+    /**
+     * Line of sight that IGNORES leaves (and other soft/foliage blocks) — used when gathering wood,
+     * so leaves in front of a tree trunk don't prevent the NPC from seeing/reaching the wood. Solid
+     * blockers (stone, dirt, etc.) still block. This lets the NPC gather wood through/behind leaves
+     * without needing to mine every leaf first.
+     */
+    private boolean hasLineOfSightIgnoringLeaves(final net.minecraft.world.level.Level level,
+                                                 final net.minecraft.world.entity.Entity observer,
+                                                 final net.minecraft.core.BlockPos target) {
+        return hasLineOfSightInternal(level, observer, target, true);
+    }
+
+    private boolean hasLineOfSightInternal(final net.minecraft.world.level.Level level,
+                                           final net.minecraft.world.entity.Entity observer,
+                                           final net.minecraft.core.BlockPos target,
+                                           final boolean ignoreLeaves) {
         final net.minecraft.world.phys.Vec3 from = observer.getEyePosition();
         final net.minecraft.world.phys.Vec3 to = net.minecraft.world.phys.Vec3.atCenterOf(target);
         final double dx = to.x - from.x;
@@ -4774,6 +5117,18 @@ public final class NpcToolRegistry {
                 continue;
             }
             final net.minecraft.world.level.block.state.BlockState blocker = level.getBlockState(check);
+            // When gathering wood, leaves, foliage, other log/trunk blocks, snow layers, and fire
+            // don't block sight — the NPC mines up/along the trunk, and thin coatings (snow on a log)
+            // or fire shouldn't hide the wood. Solid non-wood blocks (stone, dirt) still block.
+            if (ignoreLeaves && (blocker.is(net.minecraft.tags.BlockTags.LEAVES)
+                    || blocker.is(net.minecraft.tags.BlockTags.CLIMBABLE)
+                    || blocker.is(net.minecraft.tags.BlockTags.LOGS)
+                    || blocker.is(net.minecraft.tags.BlockTags.SNOW)
+                    || blocker.is(net.minecraft.tags.BlockTags.FIRE)
+                    || blocker.isAir()
+                    || blocker.getCollisionShape(level, check).isEmpty())) {
+                continue;
+            }
             if (!blocker.getCollisionShape(level, check).isEmpty()) {
                 return false;
             }
@@ -5418,11 +5773,26 @@ public final class NpcToolRegistry {
                 }
                 return "Your long-term goal has been cleared.";
             }
+            // Goal stability: if the new goal is essentially the same as the current one (case- and
+            // whitespace-insensitive), don't churn it — just confirm. This prevents the NPC from
+            // flailing by re-declaring the same goal every turn.
+            final String current = NpcData.getGoal(npc);
+            if (current != null && normalizeGoal(current).equals(normalizeGoal(goal))) {
+                return "Your long-term goal is already \"" + current + "\" — no change needed. Keep "
+                    + "working toward it; don't re-declare it.";
+            }
             NpcData.setGoal(npc, goal);
             if (npc.level().getServer() != null) {
                 NpcFileStorage.save(npc.level().getServer(), npc);
             }
-            return "Your long-term goal is now: \"" + goal + "\". Let your plans work toward it.";
+            return "Your long-term goal is now: \"" + goal + "\". Let your plans work toward it. "
+                + "Stick with this goal across turns — only change it if your situation genuinely "
+                + "requires a different direction, not just because a turn passed.";
+        }
+
+        /** Normalizes a goal for comparison (lowercase, collapse whitespace) so trivial rephrasings match. */
+        private static String normalizeGoal(final String goal) {
+            return goal.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ").trim();
         }
     }
 
@@ -5767,13 +6137,23 @@ public final class NpcToolRegistry {
             // Resolve what to look for: "wood"/"logs" -> the LOGS tag (all tree trunks); else a block.
             final java.util.function.Predicate<net.minecraft.world.level.block.Block> matcher;
             final String displayName;
-            if (resource.equals("wood") || resource.equals("logs") || resource.equals("log") || resource.equals("tree")) {
+            if (resource.equals("wood") || resource.equals("logs") || resource.equals("log") || resource.equals("tree")
+                    || resource.equals("trees")) {
+                // Generic wood search: match ALL tree logs (any wood type), so the NPC sees every
+                // available tree rather than being locked to one specific type.
                 matcher = block -> block.defaultBlockState().is(net.minecraft.tags.BlockTags.LOGS);
                 displayName = "wood (logs)";
+            } else if (resource.endsWith(" planks") || resource.equals("planks")) {
+                // Planks are CRAFTED, not found in the world. Point the NPC at the source (logs)
+                // instead of searching for planks that don't exist naturally.
+                final String woodType = resource.equals("planks") ? "" : resource.substring(0, resource.length() - " planks".length());
+                return "Planks are crafted from logs, not found in the world. Search for '"
+                    + (woodType.isEmpty() ? "wood" : woodType + " logs")
+                    + "' instead, then craft planks from the logs you gather.";
             } else {
-                final net.minecraft.resources.Identifier blockId = net.minecraft.resources.Identifier.tryParse("minecraft:" + resource);
-                final net.minecraft.world.level.block.Block targetBlock = blockId != null
-                    ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(blockId) : null;
+                // Specific resource: try to resolve the name. Handle "X wood"/"X log" by mapping to
+                // the X logs block (e.g. "oak wood" -> oak_log), and "X" -> X block.
+                net.minecraft.world.level.block.Block targetBlock = resolveResourceBlock(resource);
                 if (targetBlock == null) {
                     return "Error: I don't recognize the resource '" + resource + "'. Try 'wood', 'stone', 'sand', or an exact block name.";
                 }
@@ -5842,9 +6222,17 @@ public final class NpcToolRegistry {
      * block type, breaks them all (collecting the drops), and reports what it gathered. This is how
      * the NPC efficiently gathers wood/stone/dirt for building.
      */
-    private final class GatherTool implements TimedMiningTool {
-        /** How far (in blocks) from the NPC to scan for the target resource. */
-        private static final int SCAN_RADIUS = 8;
+    private final class GatherTool implements TimedTool {
+        /**
+         * How far (in blocks) from the NPC to scan for the target resource. Generous enough that the
+         * NPC can spot a nearby tree/vein and auto-walk to it, rather than requiring it to be right
+         * at the NPC's feet. The gather loop then walks to each block and mines it.
+         */
+        private static final int SCAN_RADIUS = 32;
+        /** Safety cap: how many blocks one autonomous gather call will mine before stopping. */
+        private static final int MAX_BLOCKS_PER_CALL = 24;
+        /** Safety cap: how many total approach/mine attempts before giving up (prevents infinite loops). */
+        private static final int MAX_ATTEMPTS_PER_CALL = 48;
         /** Safety cap on how many blocks one gather call will break. */
         private static final int MAX_BLOCKS = 64;
 
@@ -5855,10 +6243,13 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Queue nearby blocks of one resource and mine them one at a time. Wood searches include "
-                + "tall tree trunks. If a block is too far away, I walk to a safe position beside it; if it "
-                + "remains occluded, I skip it instead of retrying forever. Move around and gather again to rescan. "
-                + "Use 'wood'/'logs', 'stone'/'cobblestone', 'dirt', or an exact block name.";
+            return "THE efficient way to gather a resource: queue nearby blocks of one type and I mine them "
+                + "all automatically — walking to each, mining it, and collecting the drops, one after another, "
+                + "until done. PREFER this over mining blocks one at a time with mine_block when you want a "
+                + "resource (wood, stone, etc.). Be reasonably close to the resource (a few blocks) so I can "
+                + "reach it; I handle the walking to each block myself. Leaves don't block wood (I mine trunks "
+                + "through leaves); solid blocks (stone, dirt) do block. Use 'wood'/'logs' (finds ALL tree "
+                + "types), 'stone'/'cobblestone', 'dirt', or an exact block name.";
         }
 
         @Override
@@ -5930,7 +6321,12 @@ public final class NpcToolRegistry {
                                 continue;
                             }
                             final net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
-                            if (!st.isAir() && matcher.test(st.getBlock()) && hasLineOfSight(level, npc, pos)) {
+                            // For wood, use leaf-permeable line of sight so leaves in front of the trunk
+                            // don't hide the wood from the scan (the NPC can mine through leaves).
+                            final boolean los = gatheringWood
+                                ? hasLineOfSightIgnoringLeaves(level, npc, pos)
+                                : hasLineOfSight(level, npc, pos);
+                            if (!st.isAir() && matcher.test(st.getBlock()) && los) {
                                 found.add(pos);
                             }
                         }
@@ -5939,23 +6335,108 @@ public final class NpcToolRegistry {
                 if (found.isEmpty()) {
                     return CompletableFuture.completedFuture("I couldn't find any " + displayName + " within " + SCAN_RADIUS + " blocks of me. Try moving closer to one.");
                 }
-                // Sort nearest-first and cap the queue at MAX_BLOCKS.
-                found.sort((a, b) -> Double.compare(a.distSqr(origin), b.distSqr(origin)));
-                for (int i = 0; i < Math.min(MAX_BLOCKS, found.size()); i++) {
-                    state.gatherQueue.add(found.get(i));
+                // TARGET LOCKING: group the found blocks into connected structures (one tree / one
+                // vein) and gather the NEAREST complete structure, rather than scattered blocks from
+                // multiple trees. This makes "gather wood" chop one coherent tree at a time.
+                final java.util.List<net.minecraft.core.BlockPos> target =
+                    lockOntoNearestStructure(found, origin);
+                // Sort the locked structure nearest-first and cap the queue at MAX_BLOCKS.
+                target.sort((a, b) -> Double.compare(a.distSqr(origin), b.distSqr(origin)));
+                for (int i = 0; i < Math.min(MAX_BLOCKS, target.size()); i++) {
+                    state.gatherQueue.add(target.get(i));
                 }
             }
 
-            // Mine the next block in the queue (one per call), with the break animation/particles/sound.
+            // AUTONOMOUS gather loop: work through the WHOLE queue in one call — approach each block,
+            // mine it, collect the drops, then automatically move to the next — until the queue is
+            // empty, a safety limit is hit, or a block becomes unreachable. This avoids the old
+            // "mine one block per call, then the LLM interleaves moves" ping-pong.
             if (state == null || state.gatherQueue.isEmpty()) {
                 return CompletableFuture.completedFuture("I have nothing queued to gather. Call gather again with a resource to queue up blocks.");
             }
             final NpcBlueprint ownBlueprint = server == null
                 ? new NpcBlueprint()
                 : NpcBlueprint.load(server, npc.getUUID());
+            // Counters for the safety limits (how many mined, how many attempts made).
+            final int[] mined = {0};
+            final int[] attempts = {0};
+            return gatherNextBlock(state, ownBlueprint, level, displayName, radius, mined, attempts, gatheringWood);
+        }
+
+        /**
+         * Recursively mines the next queued block, then chains to the next one, until the queue is
+         * empty, a safety limit is reached, or a block is unreachable. Each block is approached,
+         * mined (with animation), and its drops collected before moving on. Runs on the agent thread
+         * via the returned future chain (each beginMining completes on the server tick thread).
+         */
+        /**
+         * Target locking: group the found blocks into connected structures (blocks touching each
+         * other, including diagonally) and return the blocks of the NEAREST structure to the origin.
+         * This makes "gather wood" chop one coherent tree (or one vein) at a time, instead of grabbing
+         * scattered blocks from multiple trees. Falls back to all blocks if grouping finds nothing.
+         */
+        private java.util.List<net.minecraft.core.BlockPos> lockOntoNearestStructure(
+                final java.util.List<net.minecraft.core.BlockPos> found,
+                final net.minecraft.core.BlockPos origin) {
+            if (found.size() <= 1) {
+                return new java.util.ArrayList<>(found);
+            }
+            // Build a set for O(1) membership checks.
+            final java.util.Set<net.minecraft.core.BlockPos> remaining =
+                new java.util.HashSet<>(found);
+            final java.util.List<java.util.List<net.minecraft.core.BlockPos>> structures =
+                new java.util.ArrayList<>();
+            // Flood-fill connected components (6-neighborhood: up/down/north/south/east/west).
+            while (!remaining.isEmpty()) {
+                final net.minecraft.core.BlockPos seed = remaining.iterator().next();
+                final java.util.List<net.minecraft.core.BlockPos> component = new java.util.ArrayList<>();
+                final java.util.Deque<net.minecraft.core.BlockPos> stack = new java.util.ArrayDeque<>();
+                stack.push(seed);
+                while (!stack.isEmpty()) {
+                    final net.minecraft.core.BlockPos cur = stack.pop();
+                    if (!remaining.remove(cur)) {
+                        continue;
+                    }
+                    component.add(cur);
+                    for (final net.minecraft.core.Direction dir : net.minecraft.core.Direction.values()) {
+                        final net.minecraft.core.BlockPos neighbor = cur.relative(dir);
+                        if (remaining.contains(neighbor)) {
+                            stack.push(neighbor);
+                        }
+                    }
+                }
+                structures.add(component);
+            }
+            if (structures.isEmpty()) {
+                return new java.util.ArrayList<>(found);
+            }
+            // Pick the structure whose nearest block is closest to the origin (the tree/vein we're closest to).
+            java.util.List<net.minecraft.core.BlockPos> best = structures.get(0);
+            double bestDist = Double.MAX_VALUE;
+            for (final java.util.List<net.minecraft.core.BlockPos> structure : structures) {
+                for (final net.minecraft.core.BlockPos pos : structure) {
+                    final double d = pos.distSqr(origin);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = structure;
+                    }
+                }
+            }
+            return new java.util.ArrayList<>(best);
+        }
+
+        private CompletableFuture<String> gatherNextBlock(
+                final NpcManager.NpcState state, final NpcBlueprint ownBlueprint,
+                final net.minecraft.world.level.Level level, final String displayName, final int radius,
+                final int[] mined, final int[] attempts, final boolean gatheringWood) {
+            // Safety: stop if we've mined enough or made too many attempts (prevents infinite loops).
+            if (mined[0] >= MAX_BLOCKS_PER_CALL || attempts[0] >= MAX_ATTEMPTS_PER_CALL) {
+                return CompletableFuture.completedFuture(
+                    "Gathered " + mined[0] + " " + displayName + " block(s) (safety limit reached). "
+                    + "Call gather again to continue if more are needed.");
+            }
+            // Skip queued blocks that are gone, in another's territory, or part of this NPC's build.
             net.minecraft.core.BlockPos next = state.gatherQueue.peekFirst();
-            // Skip any queued blocks that are no longer there (e.g. already gone) OR that belong to
-            // another AI Player's territory or this NPC's recorded build.
             while (next != null
                     && (level.getBlockState(next).isAir()
                         || NpcManager.getTerritoryOwner(level, next, npc.getUUID()) != null
@@ -5964,23 +6445,41 @@ public final class NpcToolRegistry {
                 next = state.gatherQueue.peekFirst();
             }
             if (next == null) {
-                return CompletableFuture.completedFuture("I've finished gathering the queued " + displayName + " blocks.");
+                return CompletableFuture.completedFuture(
+                    "Finished gathering the queued " + displayName + " blocks (" + mined[0] + " mined).");
             }
 
-            final String approachResult = approachBlockForMining(next);
+            attempts[0]++;
+            final net.minecraft.core.BlockPos target = next;
+            // Approach the block (walk to a safe adjacent position). If we can't get there, skip it
+            // and try the next queued block rather than giving up the whole gather.
+            final String approachResult = approachBlockForMining(target);
             if (approachResult != null) {
-                return CompletableFuture.completedFuture(approachResult);
-            }
-            if (!hasLineOfSight(level, npc, next)) {
                 state.gatherQueue.pollFirst();
-                return CompletableFuture.completedFuture("Skipped the queued " + displayName + " block at (" + next.getX() + ", "
-                    + next.getY() + ", " + next.getZ() + ") because it is still occluded from this position. "
-                    + "Call gather again to continue; after the queue, move around the tree and rescan for remaining logs.");
+                // Keep going through the queue (don't abort the whole gather on one unreachable block).
+                return gatherNextBlock(state, ownBlueprint, level, displayName, radius, mined, attempts, gatheringWood)
+                    .thenApply(rest -> "Skipped an unreachable " + displayName + " block. " + rest);
+            }
+            // For wood, use leaf-permeable line of sight (matching the scan) so blocks behind leaves
+            // aren't wrongly skipped as "occluded" — the NPC can mine trunks through leaves.
+            final boolean canSee = gatheringWood
+                ? hasLineOfSightIgnoringLeaves(level, npc, target)
+                : hasLineOfSight(level, npc, target);
+            if (!canSee) {
+                state.gatherQueue.pollFirst();
+                return gatherNextBlock(state, ownBlueprint, level, displayName, radius, mined, attempts, gatheringWood)
+                    .thenApply(rest -> "Skipped an occluded " + displayName + " block. " + rest);
             }
 
-            final net.minecraft.world.level.block.state.BlockState nextState = level.getBlockState(next);
+            final net.minecraft.world.level.block.state.BlockState nextState = level.getBlockState(target);
             equipMiningTool(nextState);
-            return NpcManager.beginMining(npc, next, true, false, displayName, radius + 2, 5);
+            // Mine this block; when done, count it and recursively gather the next one.
+            return NpcManager.beginMining(npc, target, true, false, displayName, radius + 2, 5)
+                .thenCompose(miningResult -> {
+                    mined[0]++;
+                    return gatherNextBlock(state, ownBlueprint, level, displayName, radius, mined, attempts, gatheringWood)
+                        .thenApply(rest -> rest);
+                });
         }
 
         @Override
@@ -5997,6 +6496,57 @@ public final class NpcToolRegistry {
             // Try a few common variations (e.g. "stone" -> "cobblestone" is NOT auto-mapped; only exact).
             return null;
         }
+
+    }
+
+    /**
+     * Resolves a resource name to a block, handling flexible naming:
+     * - "oak wood" / "oak log" / "oak logs" -> oak_log
+     * - "oak" -> oak_log (a bare wood type implies its logs)
+     * - exact block names ("stone", "sand", "oak_log") -> that block
+     * Returns null if nothing matches. Shared by find_resource and gather.
+     */
+    private net.minecraft.world.level.block.Block resolveResourceBlock(final String name) {
+        // Direct exact match first (e.g. "oak_log", "stone").
+        final net.minecraft.resources.Identifier direct = net.minecraft.resources.Identifier.tryParse("minecraft:" + name);
+        if (direct != null) {
+            final net.minecraft.world.level.block.Block exact =
+                net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(direct);
+            if (exact != null) {
+                return exact;
+            }
+        }
+        // "X wood" / "X log" / "X logs" -> "X_log".
+        String base = name;
+        if (base.endsWith(" wood")) {
+            base = base.substring(0, base.length() - " wood".length());
+        } else if (base.endsWith(" logs")) {
+            base = base.substring(0, base.length() - " logs".length());
+        } else if (base.endsWith(" log")) {
+            base = base.substring(0, base.length() - " log".length());
+        }
+        if (!base.equals(name)) {
+            final net.minecraft.resources.Identifier logId =
+                net.minecraft.resources.Identifier.tryParse("minecraft:" + base + "_log");
+            if (logId != null) {
+                final net.minecraft.world.level.block.Block logBlock =
+                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(logId);
+                if (logBlock != null) {
+                    return logBlock;
+                }
+            }
+        }
+        // Bare wood type (e.g. "oak", "spruce") -> its logs.
+        final net.minecraft.resources.Identifier bareLogId =
+            net.minecraft.resources.Identifier.tryParse("minecraft:" + base + "_log");
+        if (bareLogId != null) {
+            final net.minecraft.world.level.block.Block bareLog =
+                net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(bareLogId);
+            if (bareLog != null) {
+                return bareLog;
+            }
+        }
+        return null;
     }
 
     /**
@@ -6015,7 +6565,10 @@ public final class NpcToolRegistry {
             return "Create a plan to work through over one or more turns. Give a short goal, an ordered "
                 + "list of concrete steps, and (optionally) a prediction of what the steps should produce "
                 + "(e.g. 'each mine breaks dirt; stop when a block below is stone'). This REPLACES any "
-                + "existing plan. Use advance_plan to step through it.";
+                + "existing plan. Use advance_plan to step through it. "
+                + "Order subtasks so PREREQUISITES come first — e.g. to build a house: gather wood FIRST, "
+                + "then choose a flat spot, then craft a crafting table, then build the structure, then "
+                + "place furniture. Don't start building before you have the materials.";
         }
 
         @Override
@@ -6156,6 +6709,16 @@ public final class NpcToolRegistry {
             if (requiresVerifiedShelter(plan, completedStep) && !homeShelterIsVerified()) {
                 return "Cannot advance this house/shelter construction step: the complete recorded shelter template "
                     + "is not present at your saved home. Use build_shelter, then verify the result before advancing.";
+            }
+            // "Code the checks": mechanically verify the step's outcome before advancing, so a plan
+            // can't march forward on false assumptions. The verifier inspects position/inventory/blocks
+            // against a snapshot taken when the step began. Steps it can't verify default to "ok".
+            final NpcManager.NpcState state = NpcManager.getState(npc.getUUID());
+            final NpcReconciler.Snapshot stepStart = state != null ? state.planStepSnapshot : null;
+            final NpcPlanVerifier.Verdict verdict = NpcPlanVerifier.verify(npc, completedStep, stepStart);
+            if (!verdict.verified()) {
+                return "Cannot advance step \"" + completedStep + "\": " + verdict.reason()
+                    + " Either actually complete the step, or use cancel_plan + set_plan to replan.";
             }
             final String next = plan.advance();
             NpcPlan.save(server, npc.getUUID(), plan);

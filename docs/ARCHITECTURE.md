@@ -26,7 +26,29 @@ connection and conversation settings are loaded by `NpcConfig` and can also be
 managed through supported configuration commands and the config file. See the
 command reference for which settings each interface supports.
 
-## Autonomy and tools
+## The A/B/C cognitive architecture
+
+The NPC's mind is split into three tiers (see `ABC-ARCHITECTURE-PLAN.md` for the
+full design rationale):
+
+- **A — Conscious (`NpcAgent`):** the actor. Each turn it receives a compact
+  situation summary plus a short "story so far" briefing from B, picks tools, and
+  acts. It does not manage memory; it only uses what B hands it.
+- **B — Reconciler (`NpcReconciler`):** the subconscious. After every A action it
+  diffs the world state (position, inventory, health, hunger), flags anything
+  memorable (landmarks, resources, hazards, lessons), and persists those flags as
+  memories. B's default is silence — routine actions produce no output. It also
+  builds the short briefing A receives next turn.
+- **C — Consolidator (`NpcConsolidator`):** the dreamer. When the action book gets
+  girthy (or on "sleep"), it compresses accumulated memories into a thin distilled
+  summary and archives the raw material.
+
+**Sleep/compaction (`NpcCompaction`):** when A's context window fills past a
+threshold, the NPC "sleeps" — the session is compacted into a continuity summary,
+memories are tidied (duplicates merged, stale ones archived), a dream pass runs,
+and C consolidates the action book.
+
+### Autonomy and tools
 
 Autonomy can be enabled or disabled for each NPC. When enabled, the agent sends
 the current situation and relevant remembered context to the configured model,
@@ -34,19 +56,27 @@ then executes the model's tool calls. Tool results are returned to the model
 for subsequent decisions. The agent loop is bounded; it is not an unlimited
 sequence of actions in one server tick.
 
+Perception is **pull-based**: rather than force-feeding a full grid every turn, A
+gets a compact passive summary (position, water/air, ground, fire, light, nearby
+notable blocks in view) plus B's briefing, and calls the `perceive` tool only when
+it needs full detail.
+
 The tool registry includes:
 
-- **Perception:** a local 11-by-11 X/Z view. Each cell reports the nearest
-  visible walkable surface within 11 blocks above or below the NPC. It is a
-  surface-oriented navigation view, not a complete 3D voxel dump.
-- **Movement and survival:** point-to-point movement, jumping, eating, sleeping,
-  and interactions with the world.
-- **Work:** mining, gathering, placing, crafting, smelting, farming, repairing,
-  and related resource actions.
-- **Memory and planning:** per-NPC semantic memory, goals, multi-step plans,
-  and plan progression.
-- **Cooperation and world context:** group projects, named regions, shared
-  world knowledge, and the `explored_lattice` query.
+- **Perception:** `perceive` (detailed local view, called on demand), `look_around`,
+  and a passive nearby-view glance injected each turn.
+- **Movement and survival:** point-to-point movement (synchronous — waits for
+  arrival), jumping, eating, sleeping, and interactions with the world.
+- **Work:** `mine_block` (one targeted block), `gather` (autonomous bulk resource
+  gathering — walks to each block, mines, collects, locks onto one tree/vein at a
+  time), placing, crafting, smelting, farming, repairing, and related actions.
+- **Building:** `build_shelter` with tiered templates (tier 1 starter dirt/cobble
+  5x5, tier 2 wood/stone 5x5, tier 3 fancy brick/chiseled 7x7), with automated site
+  preparation (flattens/clears the footprint) and material auto-fallback.
+- **Memory and planning:** per-NPC semantic memory, goals, multi-step plans (with
+  mechanical step verification via `NpcPlanVerifier`), and plan progression.
+- **Cooperation and world context:** group projects, named regions, shared world
+  knowledge, and resource discovery (`find_resource`, `cave_explore`).
 - **Social actions:** speech, emotes, trading, and other supported entity
   interactions.
 
@@ -55,17 +85,28 @@ directly modify Minecraft state.
 
 ## Perception and spatial memory
 
-The local perception grid is refreshed from the NPC's current surroundings.
-Its vertical search range is 11 blocks upward and downward, while each X/Z cell
-still resolves to a nearby visible walkable surface. The grid's symbols are
-described in the returned legend.
+Perception is **pull-based**. Each turn the NPC receives a compact passive summary
+(position, dimension, water/air state, ground/fire/light, nearby players/NPCs,
+time of day, weather) plus a passive "in front of you" glance at notable blocks
+(wood, leaves, water, lava, ores) within a few blocks in the direction it faces.
+For full detail it calls the `perceive` tool, which returns the local grids
+(11-by-11 X/Z head-level and walk-surface views) with a symbol legend. This
+replaces the old model that force-fed the full grid every turn.
 
 `cave_explore` is a hazard and lighting check, not a pathfinder: it detects lava,
 large drops, and dark spots, but does not check whether blocks are passable or
-find an exit. `mine_block` can target exact coordinates. For a one-block ascent,
-the NPC must preserve the raised support block, clear the two blocks above it
-for headroom, then jump onto it; the `up` direction only targets the single
-block directly above its feet.
+find an exit. `find_resource` locates the nearest matching blocks within range
+(with line of sight); generic "wood" matches all tree types, and "X planks" is
+redirected to "X logs" (planks are crafted). `mine_block` can target exact
+coordinates. For a one-block ascent, the NPC must preserve the raised support
+block, clear the two blocks above it for headroom, then jump onto it; the `up`
+direction only targets the single block directly above its feet.
+
+`gather` is an autonomous bulk-gathering tool: it locks onto the nearest coherent
+structure (one tree/vein), then walks to each block, mines it, and collects the
+drops in one call. Line of sight for wood gathering ignores leaves, snow, and
+other logs (so the NPC can mine up/through a tree), but solid blocks still block.
+When the NPC is high up (e.g. on a tree), it can mine downward to descend.
 
 `NpcSpatialMemory` is a sparse, short-term 3D lattice associated with each NPC.
 It stores cells confirmed by perception scans; it does not infer or fill

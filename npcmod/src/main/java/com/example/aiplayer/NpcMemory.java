@@ -21,8 +21,9 @@ import org.slf4j.LoggerFactory;
 
 /**
  * One durable memory an NPC carries across compactions: a fact, preference, episode, or highlight.
- * Ported from the Daily app's Memory model. Memories are stored as readable JSON in the NPC's
- * folder ({@code AI-player/<uuid>/memories.json}).
+ * Ported from the Daily app's Memory model. Memories are stored as JSONL (one memory per line) in
+ * the NPC's folder ({@code AI-player/<uuid>/memories.json}) — crash-safe: an interrupted write only
+ * loses the incomplete trailing line, not the whole file. Legacy JSON-array files are still read.
  */
 public final class NpcMemory {
     private static final Logger LOGGER = LoggerFactory.getLogger(NpcMemory.class);
@@ -134,15 +135,39 @@ public final class NpcMemory {
         return server.getWorldPath(NPC_DIR).resolve(npcUuid.toString()).resolve(MEMORIES_FILE);
     }
 
-    /** Loads all memories for an NPC from disk. */
+    /**
+     * Loads all memories for an NPC from disk. Supports the JSONL format (one memory per line —
+     * crash-safe: a truncated write only loses the incomplete trailing line, not the whole file) and
+     * remains backward-compatible with the legacy JSON-array format.
+     */
     public static List<NpcMemory> load(final MinecraftServer server, final UUID npcUuid) {
         final List<NpcMemory> memories = new ArrayList<>();
         try {
             final Path path = getMemoriesPath(server, npcUuid);
-            if (Files.exists(path)) {
-                final JsonArray array = JsonParser.parseString(Files.readString(path, StandardCharsets.UTF_8)).getAsJsonArray();
+            if (!Files.exists(path)) {
+                return memories;
+            }
+            final String content = Files.readString(path, StandardCharsets.UTF_8);
+            final String trimmed = content.stripLeading();
+            if (trimmed.startsWith("[")) {
+                // Legacy JSON-array format: parse the whole array.
+                final JsonArray array = JsonParser.parseString(trimmed).getAsJsonArray();
                 for (final JsonElement element : array) {
                     memories.add(NpcMemory.fromJson(element.getAsJsonObject()));
+                }
+            } else {
+                // JSONL format: one memory per line. Skip any blank or corrupt/incomplete lines
+                // (crash-safe: a truncated final line is simply ignored, earlier lines survive).
+                for (final String line : content.split("\\R")) {
+                    final String stripped = line.strip();
+                    if (stripped.isEmpty()) {
+                        continue;
+                    }
+                    try {
+                        memories.add(NpcMemory.fromJson(JsonParser.parseString(stripped).getAsJsonObject()));
+                    } catch (final RuntimeException ignored) {
+                        // Corrupt/incomplete line (e.g. interrupted write); skip it, keep the rest.
+                    }
                 }
             }
         } catch (final IOException | RuntimeException e) {
@@ -151,16 +176,21 @@ public final class NpcMemory {
         return memories;
     }
 
-    /** Saves all memories for an NPC to disk. */
+    /**
+     * Saves all memories for an NPC to disk in JSONL format (one memory per line). This is
+     * crash-safe: if the game closes mid-write, only the incomplete trailing line is lost on the next
+     * load — the rest of the file remains readable (unlike a single JSON array, which would be fully
+     * corrupt).
+     */
     public static void save(final MinecraftServer server, final UUID npcUuid, final List<NpcMemory> memories) {
         try {
             final Path path = getMemoriesPath(server, npcUuid);
             Files.createDirectories(path.getParent());
-            final JsonArray array = new JsonArray();
+            final StringBuilder jsonl = new StringBuilder();
             for (final NpcMemory memory : memories) {
-                array.add(memory.toJson());
+                jsonl.append(GSON.toJson(memory.toJson())).append('\n');
             }
-            Files.writeString(path, GSON.toJson(array), StandardCharsets.UTF_8);
+            Files.writeString(path, jsonl.toString(), StandardCharsets.UTF_8);
         } catch (final IOException e) {
             LOGGER.error("Failed to save memories for NPC {}", npcUuid, e);
         }
