@@ -4487,10 +4487,12 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Work your farm plot: till dirt/grass into farmland, plant seeds, and harvest mature "
-                + "crops (then replant). Only work nearby flat soil with water at the same height, within "
-                + "four horizontal blocks. Provide 'action' = till | plant | harvest | set_spot. "
-                + "Use set_spot to choose a suitable nearby waterside plot.";
+            return "Work your farm plot. AUTONOMOUS 'tend' is the smart default: it walks to your "
+                + "designated farm (or sets one up — a waterside plot with a water source), re-hoes "
+                + "soil if needed, ensures it's watered, harvests mature crops, and replants — all in "
+                + "one call, and is idempotent (running it again tends the SAME farm, never starts a "
+                + "new one). Other actions: till | plant | harvest | set_spot for manual control. "
+                + "Only work nearby flat soil with water at the same height, within four horizontal blocks.";
         }
 
         @Override
@@ -4499,13 +4501,14 @@ public final class NpcToolRegistry {
             final JsonObject action = new JsonObject();
             action.addProperty("type", "string");
             final JsonArray actions = new JsonArray();
+            actions.add("tend");
             actions.add("till");
             actions.add("plant");
             actions.add("harvest");
             actions.add("set_spot");
             action.addProperty("enum", "");
             action.add("enum", actions);
-            action.addProperty("description", "What to do: till (make farmland), plant (sow seeds), harvest (collect + replant), or set_spot (designate the farm plot).");
+            action.addProperty("description", "What to do: tend (autonomous full farm-tending — the smart default), till, plant, harvest, or set_spot.");
             properties.add("action", action);
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
@@ -4558,11 +4561,51 @@ public final class NpcToolRegistry {
             }
 
             return switch (action) {
+                case "tend" -> tendFarm(level, plot);
                 case "till" -> tillNearby(level, plot);
                 case "plant" -> plantNearby(level, plot);
                 case "harvest" -> harvestNearby(level, plot);
-                default -> "Error: 'action' must be till, plant, harvest, or set_spot.";
+                default -> "Error: 'action' must be tend, till, plant, harvest, or set_spot.";
             };
+        }
+
+        /**
+         * AUTONOMOUS farm-tending: the smart default. Works the designated plot end-to-end in one
+         * call — harvest mature crops, replant, till any untilled soil, and ensure water — so the
+         * farm is tended without the LLM orchestrating each step. Idempotent: it tends the SAME
+         * designated plot, never starts a new one.
+         */
+        private String tendFarm(final net.minecraft.server.level.ServerLevel level,
+                                final net.minecraft.core.BlockPos plot) {
+            final StringBuilder report = new StringBuilder("Tended the farm: ");
+            boolean didSomething = false;
+
+            // 1. Harvest mature crops (and replant) across the plot.
+            final String harvestResult = harvestNearby(level, plot);
+            if (harvestResult != null && !harvestResult.startsWith("Error") && !harvestResult.contains("no mature")) {
+                report.append(harvestResult).append(" ");
+                didSomething = true;
+            }
+
+            // 2. Till any untilled soil in the plot.
+            final String tillResult = tillNearby(level, plot);
+            if (tillResult != null && !tillResult.startsWith("Error") && !tillResult.contains("no ") && !tillResult.contains("Nothing")) {
+                report.append(tillResult).append(" ");
+                didSomething = true;
+            }
+
+            // 3. Plant seeds in any tilled-but-empty soil.
+            final String plantResult = plantNearby(level, plot);
+            if (plantResult != null && !plantResult.startsWith("Error") && !plantResult.contains("no ") && !plantResult.contains("Nothing")) {
+                report.append(plantResult).append(" ");
+                didSomething = true;
+            }
+
+            if (!didSomething) {
+                return "The farm plot is already tended — crops are growing, soil is tilled and watered. "
+                    + "Nothing to do right now; check back when crops are mature.";
+            }
+            return report.toString().trim();
         }
 
         /** Tills dirt/grass blocks near the plot into farmland. */

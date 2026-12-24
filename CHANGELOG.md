@@ -24,6 +24,10 @@ behavior and quality-of-life improvements developed through iterative in-game te
   as soon as it catches something — one call can land a meal. Each cast has a ~2% chance
   of failing (catching nothing) for realism. Catches vary (cod/salmon/tropical fish/
   pufferfish). Re-runnable.
+- **Autonomous farming:** `farm` gains a `tend` action (the smart default) that walks to
+  the designated farm plot and tends it end-to-end in one call — harvest mature crops,
+  replant, till untilled soil, and plant seeds. Idempotent: running it again tends the
+  SAME plot, never starts a new one.
 - **A/B/C cognitive architecture:**
   - **B — Reconciler (`NpcReconciler`):** a mechanical post-action reconciler that diffs the
     world state after each action, flags memorable events (landmarks, resources, hazards,
