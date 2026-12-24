@@ -29,6 +29,9 @@ public final class NpcData {
     private static final String TAG_HOME_X = "NpcHomeX";
     private static final String TAG_HOME_Y = "NpcHomeY";
     private static final String TAG_HOME_Z = "NpcHomeZ";
+    private static final String TAG_BUILD_SITE_X = "NpcBuildSiteX";
+    private static final String TAG_BUILD_SITE_Y = "NpcBuildSiteY";
+    private static final String TAG_BUILD_SITE_Z = "NpcBuildSiteZ";
     private static final String TAG_BED_X = "NpcBedX";
     private static final String TAG_GOAL = "NpcGoal";
     private static final String TAG_BED_Y = "NpcBedY";
@@ -401,6 +404,36 @@ public final class NpcData {
         tag.putInt(TAG_HOME_X, pos.getX());
         tag.putInt(TAG_HOME_Y, pos.getY());
         tag.putInt(TAG_HOME_Z, pos.getZ());
+        setTag(npc, tag);
+    }
+
+    // ---- Active building site (prevents building a new shelter while one is in progress) ----
+    // Once the NPC starts building a shelter, that site becomes its destination. It can't start a
+    // NEW shelter unless it abandons the current one — preventing "build here, actually build there"
+    // confusion and stray structures.
+
+    /** Returns the NPC's active building-site position, or null if it isn't building anything. */
+    public static BlockPos getBuildingSite(final Mannequin npc) {
+        final CompoundTag tag = getTag(npc);
+        if (tag.contains(TAG_BUILD_SITE_X)) {
+            return new BlockPos(tag.getIntOr(TAG_BUILD_SITE_X, 0), tag.getIntOr(TAG_BUILD_SITE_Y, 0),
+                tag.getIntOr(TAG_BUILD_SITE_Z, 0));
+        }
+        return null;
+    }
+
+    /** Records (or clears, if pos is null) the NPC's active building site. */
+    public static void setBuildingSite(final Mannequin npc, final BlockPos pos) {
+        final CompoundTag tag = getTag(npc);
+        if (pos == null) {
+            tag.remove(TAG_BUILD_SITE_X);
+            tag.remove(TAG_BUILD_SITE_Y);
+            tag.remove(TAG_BUILD_SITE_Z);
+        } else {
+            tag.putInt(TAG_BUILD_SITE_X, pos.getX());
+            tag.putInt(TAG_BUILD_SITE_Y, pos.getY());
+            tag.putInt(TAG_BUILD_SITE_Z, pos.getZ());
+        }
         setTag(npc, tag);
     }
 

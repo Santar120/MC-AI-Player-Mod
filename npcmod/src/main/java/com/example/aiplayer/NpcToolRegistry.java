@@ -1611,6 +1611,12 @@ public final class NpcToolRegistry {
                     : "The minimum-" + coordinate.toUpperCase() + " coordinate of the shelter footprint.");
                 properties.add(coordinate, property);
             }
+            final JsonObject abandon = new JsonObject();
+            abandon.addProperty("type", "boolean");
+            abandon.addProperty("description",
+                "Set true to abandon your current building site and start a new shelter elsewhere. "
+                + "Required if you're already building one.");
+            properties.add("abandon", abandon);
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
             schema.add("properties", properties);
@@ -1668,6 +1674,18 @@ public final class NpcToolRegistry {
                 return "The shelter site is too far away. Move within 12 blocks of its center before building.";
             }
 
+            // BUILDING-SITE LOCK: once the NPC starts building a shelter, that site is its
+            // destination. It can't start a NEW shelter unless it abandons the current one (pass
+            // abandon=true), preventing "build here, actually build there" confusion and stray
+            // structures.
+            final boolean abandon = arguments.has("abandon") && arguments.get("abandon").getAsBoolean();
+            final net.minecraft.core.BlockPos existingSite = NpcData.getBuildingSite(npc);
+            if (existingSite != null && !abandon) {
+                return "You're already building a shelter at (" + existingSite.getX() + ", " + existingSite.getY()
+                    + ", " + existingSite.getZ() + "). Finish it, or pass abandon=true to abandon that site and "
+                    + "start a new one elsewhere.";
+            }
+
             // GROUND-SNAP: the NPC may specify a Y that's above the actual ground (causing the shelter
             // to float "above air"). Snap the shelter's floor down to sit on solid ground: find the
             // highest solid block in the footprint and place the foundation directly on top of it.
@@ -1680,6 +1698,9 @@ public final class NpcToolRegistry {
             if (prepResult != null) {
                 return prepResult;
             }
+            // Mark this as the active building site (the NPC's destination while building). Cleared
+            // when the build completes (becomes home) or abandoned.
+            NpcData.setBuildingSite(npc, origin);
             final int minBuildY = level.dimensionType().minY();
             final int maxBuildY = minBuildY + level.dimensionType().height();
             if (origin.getY() <= minBuildY || origin.getY() + ROOF_Y >= maxBuildY) {
@@ -1863,6 +1884,8 @@ public final class NpcToolRegistry {
             if (placed > 0) {
                 NpcData.addSkillXp(npc, NpcData.SKILL_BUILDING, placed * 5);
             }
+            // Build complete: clear the building-site lock (the shelter is now its home/destination).
+            NpcData.setBuildingSite(npc, null);
             NpcFileStorage.save(activeServer, npc);
             return "Shelter complete and verified at (" + origin.getX() + ", " + origin.getY() + ", "
                 + origin.getZ() + "): " + targets.size() + "-block " + width + "x" + width
