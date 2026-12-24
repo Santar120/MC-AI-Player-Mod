@@ -5706,11 +5706,13 @@ public final class NpcToolRegistry {
         public JsonObject parameters() {
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
+            final JsonObject properties = new JsonObject();
             final JsonObject casts = new JsonObject();
             casts.addProperty("type", "integer");
             casts.addProperty("description",
                 "Optional: how many casts to attempt (default 8, max 32). Stops early on a catch.");
-            schema.add("properties", casts);
+            properties.add("casts", casts);
+            schema.add("properties", properties);
             return schema;
         }
 
@@ -7185,16 +7187,18 @@ public final class NpcToolRegistry {
         public JsonObject parameters() {
             final JsonObject schema = new JsonObject();
             schema.addProperty("type", "object");
+            final JsonObject properties = new JsonObject();
             final JsonObject target = new JsonObject();
             target.addProperty("type", "string");
             target.addProperty("description",
                 "Optional: the ore to target (e.g. 'iron', 'diamond', 'coal', 'gold', 'copper'). "
                 + "Omit to auto-detect the most valuable ore at each depth.");
-            schema.add("properties", target);
+            properties.add("target", target);
             final JsonObject depth = new JsonObject();
             depth.addProperty("type", "integer");
             depth.addProperty("description", "Optional: how many blocks down to mine (default: mine until stopped).");
-            schema.add("properties", depth);
+            properties.add("depth", depth);
+            schema.add("properties", properties);
             return schema;
         }
 
