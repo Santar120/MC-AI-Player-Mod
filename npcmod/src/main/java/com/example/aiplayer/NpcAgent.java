@@ -706,7 +706,19 @@ public final class NpcAgent {
         sb.append("You can move, look around, mine and gather resources, build, eat, chat with players, and remember things. ");
         sb.append("You do not receive a live image or full map: use the nearby block/entity observations and tools, ");
         sb.append("and do not assume hidden blocks or distant resources exist.\n");
-        sb.append("Act autonomously and stay in character. Use your tools to interact with the world.\n\n");
+        sb.append("Act autonomously and stay in character. Use your tools to interact with the world.\n");
+        // Debug-stage awareness: when debug mode is on, the NPC knows it's in development/testing and
+        // can flag internal issues it notices (weird behavior, things not working as expected).
+        if (config != null && config.isDebugTicks()) {
+            sb.append("\n[DEVELOPMENT/DEBUG STAGE] You are currently running in a development/testing build of ");
+            sb.append("this mod, not a finished release. If you notice any INTERNAL issues — behavior that seems ");
+            sb.append("buggy, a tool not working as described, perception that seems wrong or incomplete, or ");
+            sb.append("anything that looks like a glitch — you may note it. Use the request_feature tool to flag ");
+            sb.append("capability gaps, or mention issues in your responses so the developer can see them. Your ");
+            sb.append("feedback helps improve the mod. Still play and act normally; just be aware you're in a ");
+            sb.append("testing phase and internal problems are expected and worth reporting.\n");
+        }
+        sb.append("\n");
 
         // Personality: a soft guide that nudges behavior but doesn't hard-override the LLM's agency.
         final String personality = NpcData.getPersonality(npc);
