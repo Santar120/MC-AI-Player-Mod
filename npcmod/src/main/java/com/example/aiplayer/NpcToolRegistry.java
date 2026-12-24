@@ -6153,10 +6153,12 @@ public final class NpcToolRegistry {
 
         @Override
         public String description() {
-            return "Repair your home (or any structure you built) using your blueprint. Compares the "
-                + "blueprint to the world, finds blocks that are missing or wrong (like a hole a creeper "
-                + "blew in a wall), and places the correct block back. Uses material from your inventory "
-                + "if you have it, or tells you what you need to gather.";
+            return "Repair your home (or any structure you built) using your blueprint — like a 3D printer "
+                + "filling in the gaps. Compares the blueprint to the world, finds blocks that are missing "
+                + "or wrong (like a hole a creeper blew in a wall), and places the correct block back. It "
+                + "repairs the STRUCTURE (walls/floor/roof) only — it will NOT clear or remove items, "
+                + "containers, or anything inside the house; occupied spaces are skipped. Uses material "
+                + "from your inventory if you have it, or tells you what you need to gather.";
         }
 
         @Override
