@@ -843,7 +843,11 @@ public final class NpcAgent {
         sb.append("- If you get STUCK on an objective (e.g. you can't build a bed because you lack materials, or a step is blocked), ");
         sb.append("DON'T just stall or repeat the same failed action. Break the goal into SUB-GOALS and make progress on something ");
         sb.append("you CAN do meanwhile: gather the missing materials, explore, build something smaller, or set a new plan. A blocked ");
-        sb.append("step is a reason to adapt, not to freeze. Use cancel_plan + set_plan to restructure when your current plan is stuck.\n\n");
+        sb.append("step is a reason to adapt, not to freeze. Use cancel_plan + set_plan to restructure when your current plan is stuck.\n");
+        sb.append("- If you're stuck because you LACK A CAPABILITY (a tool/ability you wish you had — not just materials), use the ");
+        sb.append("request_feature tool to describe the gap (what you want and what you keep failing at). It's recorded for review, ");
+        sb.append("so describe it clearly instead of just flailing. For material shortfalls, gather instead — request_feature is for ");
+        sb.append("missing TOOLS/abilities, not missing blocks.\n\n");
 
         // Active plan (if any), so the NPC keeps working through it across turns.
         final NpcPlan plan = NpcPlan.load(server, npc.getUUID());

@@ -32,6 +32,13 @@ behavior and quality-of-life improvements developed through iterative in-game te
   stand, mining the walls for ore (auto-detects valuable ore at each depth, or target a
   specific ore). Stops automatically when hungry, tired, or inventory full — and heads home
   to dump into a chest when full. One call mines up to ~24 blocks.
+- **Feature requests (`request_feature`):** the NPC can request a NEW tool/ability for
+  itself when it identifies a capability gap — describing what it wants and what it keeps
+  failing at. Requests are saved to a `requests` folder (timestamped text files) for a
+  developer to review. The AI reflects on its own limitations and asks for help instead of
+  just flailing.
+- **Powder snow hazard awareness:** the NPC now recognizes when it's standing in powder
+  snow (and that it's the source of its freezing damage) and is told to move to solid ground.
 - **A/B/C cognitive architecture:**
   - **B — Reconciler (`NpcReconciler`):** a mechanical post-action reconciler that diffs the
     world state after each action, flags memorable events (landmarks, resources, hazards,

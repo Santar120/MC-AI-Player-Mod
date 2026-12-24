@@ -150,6 +150,7 @@ public final class NpcToolRegistry {
         tools.add(new SetJobTool());
         tools.add(new RunCommandTool());
         tools.add(new MineVeinTool());
+        tools.add(new RequestFeatureTool());
     }
 
     /**
@@ -7363,6 +7364,96 @@ public final class NpcToolRegistry {
             return CompletableFuture.completedFuture(
                 "Mined " + mined + " block(s) (" + reason + "). Gathered: "
                 + (gathered.isEmpty() ? "no ore yet" : String.join(", ", gathered)) + ".");
+        }
+    }
+
+    /**
+     * Lets the NPC request a new feature/tool for itself when it identifies a capability gap —
+     * e.g. "I keep failing to do X; I wish I had a tool that does X." The request is written to a
+     * `requests` folder (as a timestamped text file) inside the NPC's data directory, so a developer
+     * can review what the AI thinks it's missing and decide what to build next. This is the AI
+     * reflecting on its own limitations and asking for help, rather than just flailing.
+     */
+    private final class RequestFeatureTool implements Tool {
+        @Override
+        public String name() {
+            return "request_feature";
+        }
+
+        @Override
+        public String description() {
+            return "Request a NEW feature or tool for yourself when you identify a capability gap — "
+                + "something you keep struggling with or wish you could do. Provide 'feature' (what "
+                + "you want, e.g. 'a tool that auto-collects dropped items') and 'reason' (why you "
+                + "need it / what you keep failing at). The request is saved to a requests folder for "
+                + "review. Use this instead of just failing repeatedly — describe the gap so it can be "
+                + "addressed. This does NOT give you the tool immediately; it records your request.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            final JsonObject properties = new JsonObject();
+            final JsonObject feature = new JsonObject();
+            feature.addProperty("type", "string");
+            feature.addProperty("description",
+                "The feature/tool you're requesting (e.g. 'a tool that auto-collects dropped items').");
+            properties.add("feature", feature);
+            final JsonObject reason = new JsonObject();
+            reason.addProperty("type", "string");
+            reason.addProperty("description",
+                "Why you need it — what you keep failing at or struggling with without it.");
+            properties.add("reason", reason);
+            schema.add("properties", properties);
+            final JsonArray required = new JsonArray();
+            required.add("feature");
+            schema.add("required", required);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            final String feature = arguments.has("feature") ? arguments.get("feature").getAsString().trim() : "";
+            if (feature.isEmpty()) {
+                return "Error: provide a 'feature' describing the tool/ability you're requesting.";
+            }
+            final String reason = arguments.has("reason") ? arguments.get("reason").getAsString().trim() : "";
+            final MinecraftServer activeServer = npc.level().getServer();
+            if (activeServer == null) {
+                return "Error: cannot save a feature request without an active server.";
+            }
+
+            // Write the request to <world>/AI-player/<uuid>/requests/<timestamp>.txt
+            try {
+                final java.nio.file.Path npcFolder = activeServer.getWorldPath(
+                        new net.minecraft.world.level.storage.LevelResource("AI-player"))
+                    .resolve(npc.getUUID().toString())
+                    .resolve("requests");
+                java.nio.file.Files.createDirectories(npcFolder);
+                final String timestamp = java.time.LocalDateTime.now()
+                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+                final String npcName = npc.getCustomName() != null ? npc.getCustomName().getString() : "NPC";
+                final StringBuilder content = new StringBuilder();
+                content.append("Feature Request\n");
+                content.append("================\n");
+                content.append("From: ").append(npcName).append(" (").append(npc.getUUID()).append(")\n");
+                content.append("Time: ").append(java.time.LocalDateTime.now()).append("\n\n");
+                content.append("Requested feature:\n").append(feature).append("\n\n");
+                if (!reason.isEmpty()) {
+                    content.append("Reason / what I keep failing at:\n").append(reason).append("\n");
+                }
+                final java.nio.file.Path file = npcFolder.resolve(timestamp + ".txt");
+                java.nio.file.Files.writeString(file, content.toString(), java.nio.charset.StandardCharsets.UTF_8);
+
+                LOGGER.info("NPC {} requested a feature: {} (saved to {})", npcName, feature, file.getFileName());
+                return "Recorded your feature request: \"" + feature + "\". It's saved to the requests "
+                    + "folder for review — a developer can look at what you're missing and consider "
+                    + "building it. Keep working with what you have for now.";
+            } catch (final java.io.IOException e) {
+                LOGGER.error("Failed to save feature request for NPC {}", npc.getUUID(), e);
+                return "Error: couldn't save the feature request (" + e.getMessage() + ").";
+            }
         }
     }
 }
