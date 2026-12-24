@@ -34,6 +34,7 @@ public final class NpcSpectatorOverlay {
     private static String currentTask = "";
     private static String observation = "";
     private static String controlMode = "";
+    private static String perception = "";
     private static int rightPage;
 
     private record TraceEvent(String type, String details, long time) {}
@@ -84,6 +85,7 @@ public final class NpcSpectatorOverlay {
             currentTask = "";
             observation = "";
             controlMode = "";
+            perception = "";
             rightPage = 0;
             EVENTS.clear();
             if (minecraft.options != null) {
@@ -106,6 +108,8 @@ public final class NpcSpectatorOverlay {
             currentTask = details;
         } else if ("OBSERVATION".equals(type)) {
             observation = details;
+        } else if ("PERCEPTION".equals(type)) {
+            perception = details;
         } else if ("CONTROL MODE".equals(type)) {
             controlMode = details;
         } else if ("TOOL RESULT: perceive".equals(type)) {
@@ -143,6 +147,7 @@ public final class NpcSpectatorOverlay {
         currentTask = "";
         observation = "";
         controlMode = "";
+        perception = "";
         rightPage = 0;
         EVENTS.clear();
     }
@@ -160,7 +165,7 @@ public final class NpcSpectatorOverlay {
     }
 
     /** Number of right-panel pages: status, surroundings, inventory, grids, lattice. */
-    private static final int RIGHT_PAGE_COUNT = 5;
+    private static final int RIGHT_PAGE_COUNT = 6;
 
     private static final class TraceLayer implements ForgeLayer {
         @Override
@@ -213,7 +218,8 @@ public final class NpcSpectatorOverlay {
                 case 1 -> "B · RECONCILER  [2/" + RIGHT_PAGE_COUNT + "]";
                 case 2 -> "C · CONSOLIDATOR  [3/" + RIGHT_PAGE_COUNT + "]";
                 case 3 -> "SURROUNDINGS (B's view)  [4/" + RIGHT_PAGE_COUNT + "]";
-                default -> "STATUS & INVENTORY  [5/" + RIGHT_PAGE_COUNT + "]";
+                case 4 -> "PERCEPTION (what it sees)  [5/" + RIGHT_PAGE_COUNT + "]";
+                default -> "STATUS & INVENTORY  [6/" + RIGHT_PAGE_COUNT + "]";
             };
             graphics.text(font, rightTitle, contentXRight, y, 0xFFFFFFFF);
             y += 17;
@@ -235,6 +241,12 @@ public final class NpcSpectatorOverlay {
                     drawSection(graphics, font, "IN FRONT / ENTITIES",
                         sections.getOrDefault("inFront", "") + "\n" + sections.getOrDefault("entities", ""),
                         contentXRight, y, contentWidth, Math.max(3, (bottom - y - 10) / 9), bottom - 8);
+                }
+                case 4 -> {
+                    // PERCEPTION: exactly what the NPC sees this turn (passive state + nearby view
+                    // with directions), so you can verify its perception is wide enough to plan.
+                    drawSection(graphics, font, "WHAT THE NPC SEES", perception,
+                        contentXRight, y, contentWidth, Math.max(4, (bottom - y - 10) / 9), bottom - 8);
                 }
                 default -> {
                     y = drawSection(graphics, font, "NPC STATUS", sections.getOrDefault("status", ""),

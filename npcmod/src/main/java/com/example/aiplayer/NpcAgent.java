@@ -444,6 +444,12 @@ public final class NpcAgent {
             "MISSION", describeTraceMission(server, npc));
         com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
             "OBSERVATION", passiveObservation);
+        // Publish the full perception (passive state + nearby view with directions) so the spectator
+        // overlay can show exactly what the NPC sees, page by page.
+        final String perceptionDump = "Passive: " + passiveObservation + "\nIn view (24 blocks): "
+            + (nearbyView.isEmpty() ? "(nothing notable)" : nearbyView);
+        com.example.aiplayer.network.NpcTracePacket.publish(server, npc.getUUID(), npcName(),
+            "PERCEPTION", perceptionDump);
         system.addProperty("content", buildSystemPrompt(memories)
             + "\nCurrent surroundings (compact): " + passiveObservation
             + (nearbyView.isEmpty() ? "" : "\nIn front of you: " + nearbyView)
