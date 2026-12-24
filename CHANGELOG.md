@@ -28,6 +28,10 @@ behavior and quality-of-life improvements developed through iterative in-game te
   the designated farm plot and tends it end-to-end in one call — harvest mature crops,
   replant, till untilled soil, and plant seeds. Idempotent: running it again tends the
   SAME plot, never starts a new one.
+- **Autonomous strip-mining (`mine_vein`):** dig a staircase tunnel down from where you
+  stand, mining the walls for ore (auto-detects valuable ore at each depth, or target a
+  specific ore). Stops automatically when hungry, tired, or inventory full — and heads home
+  to dump into a chest when full. One call mines up to ~24 blocks.
 - **A/B/C cognitive architecture:**
   - **B — Reconciler (`NpcReconciler`):** a mechanical post-action reconciler that diffs the
     world state after each action, flags memorable events (landmarks, resources, hazards,

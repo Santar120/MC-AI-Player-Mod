@@ -1839,6 +1839,11 @@ public final class NpcManager {
         }
     }
 
+    /** Public accessor: find the NpcMob brain linked to an NPC (for tools that need to navigate it). */
+    public static NpcMob findLinkedBrainPublic(final net.minecraft.server.level.ServerLevel level, final UUID npcUuid) {
+        return findLinkedBrain(level, npcUuid);
+    }
+
     /** Finds the NpcMob brain linked to the given NPC UUID, or null if none exists. */
     private static NpcMob findLinkedBrain(final net.minecraft.server.level.ServerLevel level, final UUID npcUuid) {
         for (final net.minecraft.world.entity.Entity entity : level.getAllEntities()) {

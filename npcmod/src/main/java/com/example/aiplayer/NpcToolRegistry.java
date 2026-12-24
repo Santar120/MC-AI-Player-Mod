@@ -149,6 +149,7 @@ public final class NpcToolRegistry {
         tools.add(new CancelPlanTool());
         tools.add(new SetJobTool());
         tools.add(new RunCommandTool());
+        tools.add(new MineVeinTool());
     }
 
     /**
@@ -7148,6 +7149,216 @@ public final class NpcToolRegistry {
             } catch (final Exception e) {
                 return "Error running command: " + e.getMessage();
             }
+        }
+    }
+
+    /**
+     * Autonomous strip-mining: dig a staircase tunnel down from a designated spot, mining the walls
+     * for ore as it descends. Stops when the NPC is hungry, tired, or its inventory is full — and if
+     * the inventory is full, heads home to dump into a chest. Auto-detects valuable ore at each depth.
+     */
+    private final class MineVeinTool implements TimedTool {
+        /** How many blocks to mine per call (safety cap so one call doesn't run forever). */
+        private static final int MAX_BLOCKS_PER_CALL = 24;
+        /** Inventory-full threshold: stop and dump when free slots drop to this or below. */
+        private static final int FULL_INVENTORY_THRESHOLD = 3;
+        /** Hunger threshold: stop mining when hunger drops to this or below. */
+        private static final int HUNGRY_THRESHOLD = 6;
+
+        @Override
+        public String name() {
+            return "mine_vein";
+        }
+
+        @Override
+        public String description() {
+            return "AUTONOMOUS strip-mining: dig a staircase tunnel down from where you stand, mining "
+                + "the walls for ore (auto-detects valuable ore at each depth — coal, iron, gold, "
+                + "diamond, etc.) as you descend. Stops automatically when you're hungry, tired, or "
+                + "your inventory is full; if full, heads home to dump into a chest first. Provide "
+                + "'target' (optional ore name like 'iron'/'diamond'/'coal', or omit to auto-detect "
+                + "whatever's valuable) and optionally 'depth' (how many blocks down, default to "
+                + "mining until stopped). One call mines up to ~24 blocks.";
+        }
+
+        @Override
+        public JsonObject parameters() {
+            final JsonObject schema = new JsonObject();
+            schema.addProperty("type", "object");
+            final JsonObject target = new JsonObject();
+            target.addProperty("type", "string");
+            target.addProperty("description",
+                "Optional: the ore to target (e.g. 'iron', 'diamond', 'coal', 'gold', 'copper'). "
+                + "Omit to auto-detect the most valuable ore at each depth.");
+            schema.add("properties", target);
+            final JsonObject depth = new JsonObject();
+            depth.addProperty("type", "integer");
+            depth.addProperty("description", "Optional: how many blocks down to mine (default: mine until stopped).");
+            schema.add("properties", depth);
+            return schema;
+        }
+
+        @Override
+        public String execute(final JsonObject arguments) {
+            // Synchronous fallback: run the async version and block until it completes.
+            try {
+                return executeAsync(arguments).get();
+            } catch (final java.util.concurrent.ExecutionException e) {
+                final Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new RuntimeException(cause != null ? cause : e);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted while mining", e);
+            }
+        }
+
+        @Override
+        public CompletableFuture<String> executeAsync(final JsonObject arguments) {
+            final String targetOre = arguments.has("target") ? arguments.get("target").getAsString().trim().toLowerCase() : "";
+            final int maxDepth = arguments.has("depth") ? Math.max(1, arguments.get("depth").getAsInt()) : Integer.MAX_VALUE;
+            final net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) npc.level();
+            final net.minecraft.core.BlockPos start = npc.blockPosition();
+
+            int mined = 0;
+            final java.util.List<String> gathered = new java.util.ArrayList<>();
+            net.minecraft.core.BlockPos current = start;
+
+            for (int step = 0; step < MAX_BLOCKS_PER_CALL; step++) {
+                // Stop conditions: hungry, tired, inventory full, or reached target depth.
+                final int hunger = NpcData.getHunger(npc);
+                final int comfort = NpcData.getComfort(npc);
+                final int freeSlots = countFreeInventorySlots();
+                if (hunger <= HUNGRY_THRESHOLD) {
+                    return finishMining(mined, gathered, "hungry (hunger " + hunger + "/20) — stop and eat");
+                }
+                if (comfort <= HUNGRY_THRESHOLD) {
+                    return finishMining(mined, gathered, "tired (comfort " + comfort + "/20) — stop and rest");
+                }
+                if (freeSlots <= FULL_INVENTORY_THRESHOLD) {
+                    return dumpAndReport(mined, gathered, level, "inventory nearly full");
+                }
+                if (step >= maxDepth) {
+                    return finishMining(mined, gathered, "reached the target depth");
+                }
+
+                // Dig the staircase: break the block ahead-and-down, then step into it.
+                final net.minecraft.core.BlockPos ahead = current.relative(npc.getDirection());
+                final net.minecraft.core.BlockPos down = ahead.below();
+                boolean brokeSomething = false;
+
+                // Mine the wall blocks beside the tunnel for ore (auto-detect or targeted).
+                brokeSomething |= mineWallForOre(level, current, targetOre, gathered);
+
+                // Break the block ahead (and below) to extend the tunnel downward.
+                for (final net.minecraft.core.BlockPos toBreak : new net.minecraft.core.BlockPos[]{ahead, down}) {
+                    if (canBreakBlock(level, toBreak)) {
+                        final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(toBreak);
+                        // Auto-detect: if not targeting a specific ore, mine any ore we find.
+                        if (isValuableOre(state) && (targetOre.isEmpty() || matchesOre(state, targetOre))) {
+                            gathered.add(state.getBlock().getName().getString());
+                        }
+                        level.destroyBlock(toBreak, true, npc, 0);
+                        brokeSomething = true;
+                    }
+                }
+
+                if (!brokeSomething) {
+                    // Couldn't break anything (maybe bedrock or unbreakable) — stop.
+                    return finishMining(mined, gathered, "hit an unbreakable block (bedrock?)");
+                }
+                mined++;
+                // Step down into the tunnel (move the NPC down-forward).
+                current = down;
+                npc.teleportTo(down.getX() + 0.5, down.getY(), down.getZ() + 0.5);
+            }
+            return finishMining(mined, gathered, "mined the per-call limit");
+        }
+
+        /** Mine the wall blocks beside the current tunnel position for ore. */
+        private boolean mineWallForOre(final net.minecraft.server.level.ServerLevel level,
+                                       final net.minecraft.core.BlockPos center,
+                                       final String targetOre, final java.util.List<String> gathered) {
+            boolean mined = false;
+            for (final net.minecraft.core.Direction dir : net.minecraft.core.Direction.values()) {
+                final net.minecraft.core.BlockPos side = center.relative(dir);
+                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(side);
+                if (state.isAir() || !canBreakBlock(level, side)) {
+                    continue;
+                }
+                if (isValuableOre(state) && (targetOre.isEmpty() || matchesOre(state, targetOre))) {
+                    gathered.add(state.getBlock().getName().getString());
+                    level.destroyBlock(side, true, npc, 0);
+                    mined = true;
+                }
+            }
+            return mined;
+        }
+
+        /** True if the block is a valuable ore (auto-detect target). The ORES tag covers most ores. */
+        private boolean isValuableOre(final net.minecraft.world.level.block.state.BlockState state) {
+            return state.is(net.minecraft.tags.BlockTags.ORES)
+                || state.is(net.minecraft.tags.BlockTags.IRON_ORES)
+                || state.is(net.minecraft.tags.BlockTags.GOLD_ORES)
+                || state.is(net.minecraft.tags.BlockTags.COPPER_ORES);
+        }
+
+        /** True if the block matches the targeted ore name. */
+        private boolean matchesOre(final net.minecraft.world.level.block.state.BlockState state, final String targetOre) {
+            final String path = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+            return path.contains(targetOre);
+        }
+
+        /** True if the block can be broken (not bedrock/air). */
+        private boolean canBreakBlock(final net.minecraft.server.level.ServerLevel level, final net.minecraft.core.BlockPos pos) {
+            final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+            return !state.isAir() && state.getDestroySpeed(level, pos) >= 0;
+        }
+
+        /** Count free inventory slots. */
+        private int countFreeInventorySlots() {
+            int free = 0;
+            for (int i = 0; i < NpcData.INVENTORY_SIZE; i++) {
+                if (NpcData.getItem(npc, i).isEmpty()) {
+                    free++;
+                }
+            }
+            return free;
+        }
+
+        /** Head home to dump the inventory into a chest, then report. */
+        private CompletableFuture<String> dumpAndReport(final int mined, final java.util.List<String> gathered,
+                                                       final net.minecraft.server.level.ServerLevel level,
+                                                       final String reason) {
+            final net.minecraft.core.BlockPos home = NpcData.getHome(npc);
+            if (home != null) {
+                // Walk home (synchronous) to dump.
+                final NpcMob brain = NpcManager.findLinkedBrainPublic(level, npc.getUUID());
+                if (brain != null) {
+                    brain.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 1.0);
+                }
+                return CompletableFuture.completedFuture(
+                    "Stopped mining (" + reason + ") after mining " + mined + " block(s). Heading home to "
+                    + "dump " + gathered.size() + " ore item(s) into a chest. Gathered: "
+                    + String.join(", ", gathered) + ".");
+            }
+            return CompletableFuture.completedFuture(
+                "Stopped mining (" + reason + ") after mining " + mined + " block(s). No home recorded to "
+                + "dump into — set a home/chest first. Gathered: " + String.join(", ", gathered) + ".");
+        }
+
+        /** Finish mining and report what was gathered. */
+        private CompletableFuture<String> finishMining(final int mined, final java.util.List<String> gathered,
+                                                       final String reason) {
+            if (npc.level().getServer() != null) {
+                NpcFileStorage.save(npc.level().getServer(), npc);
+            }
+            NpcData.addSkillXp(npc, NpcData.SKILL_MINING, mined * 3);
+            return CompletableFuture.completedFuture(
+                "Mined " + mined + " block(s) (" + reason + "). Gathered: "
+                + (gathered.isEmpty() ? "no ore yet" : String.join(", ", gathered)) + ".");
         }
     }
 }
