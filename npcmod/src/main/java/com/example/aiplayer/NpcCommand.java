@@ -154,7 +154,8 @@ public final class NpcCommand {
                     .then(Commands.literal("state").executes(NpcCommand::debugState))
                     .then(Commands.literal("sync").executes(NpcCommand::debugSync))
                     .then(Commands.literal("pathfinding").executes(NpcCommand::debugPathfinding))
-                    .then(Commands.literal("test-job").executes(NpcCommand::debugTestJob))))
+                    .then(Commands.literal("test-job").executes(NpcCommand::debugTestJob))
+                    .then(Commands.literal("perception").executes(NpcCommand::debugPerception))))
             .then(Commands.literal("list").executes(NpcCommand::list))
             .then(Commands.literal("sleepall").requires(CHEAT_CHECK).executes(NpcCommand::sleepAll));
     }
@@ -461,6 +462,33 @@ public final class NpcCommand {
         
         final String summary = NpcDebug.getNpcStateSummary(mannequin, brain);
         source.sendSuccess(() -> Component.literal(summary), false);
+        return 1;
+    }
+
+    /**
+     * Shows exactly what the NPC "sees" this turn — its passive perception (the compact observation
+     * + the nearby-in-view glance). This reveals whether the NPC can actually perceive the world
+     * (water, trees, etc.) well enough to plan, or if its view is too narrow.
+     */
+    private static int debugPerception(final CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        final CommandSourceStack source = ctx.getSource();
+        final String target = StringArgument.getString(ctx, "target");
+        final net.minecraft.world.entity.decoration.Mannequin mannequin = findNpcByName(source, target);
+        if (mannequin == null) {
+            source.sendFailure(Component.literal("NPC not found: " + target));
+            return 0;
+        }
+        final String passive = NpcAgent.describePassiveState(mannequin);
+        final String nearbyView = NpcAgent.describeNearbyInView(mannequin);
+        final StringBuilder sb = new StringBuilder();
+        sb.append("=== What ").append(target).append(" SEES this turn ===\n");
+        sb.append("Passive state: ").append(passive).append("\n");
+        sb.append("In front of you (6 blocks ahead): ")
+            .append(nearbyView.isEmpty() ? "(nothing notable in view)" : nearbyView).append("\n");
+        sb.append("\nNote: the NPC only passively sees ~6 blocks ahead in the direction it faces. ");
+        sb.append("For a wider view it must call the perceive tool. If this looks too narrow to plan ");
+        sb.append("with (can't spot water/trees), the passive perception range may need widening.");
+        source.sendSuccess(() -> Component.literal(sb.toString()), false);
         return 1;
     }
     

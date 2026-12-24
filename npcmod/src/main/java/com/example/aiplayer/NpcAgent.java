@@ -579,26 +579,30 @@ public final class NpcAgent {
     public static String describeNearbyInView(final Mannequin npc) {
         final net.minecraft.world.level.Level level = npc.level();
         final net.minecraft.core.BlockPos feet = npc.blockPosition();
-        final net.minecraft.core.Direction facing = npc.getDirection();
-        // Scan a short corridor in front of the NPC: a few blocks ahead, at foot/head height.
-        final int ahead = 6;
+        // Scan a WIDE area around the NPC (not just directly ahead) so it can actually perceive the
+        // world well enough to plan — spot water/lakes, trees, ores at a distance. A coarse grid
+        // (every 2 blocks) out to ~24 blocks, sampling foot/head height. This gives the NPC enough
+        // situational awareness to choose a good spot (e.g. "there's water to the northeast").
+        final int radius = 24;
+        final int step = 2;
         final java.util.Map<String, Integer> counts = new java.util.LinkedHashMap<>();
-        net.minecraft.core.BlockPos nearest = null;
-        double nearestDistSqr = Double.MAX_VALUE;
-        for (int d = 1; d <= ahead; d++) {
-            for (int dy = -1; dy <= 1; dy++) {
-                final net.minecraft.core.BlockPos pos = feet.relative(facing, d).offset(0, dy, 0);
-                final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
-                if (state.isAir()) {
-                    continue;
-                }
-                final String label = classifyNotable(state);
-                if (label != null) {
-                    counts.merge(label, 1, Integer::sum);
-                    final double distSqr = pos.distSqr(feet);
-                    if (distSqr < nearestDistSqr) {
-                        nearestDistSqr = distSqr;
-                        nearest = pos;
+        // Track the nearest of each notable type and its direction, so the NPC knows WHERE to look.
+        final java.util.Map<String, net.minecraft.core.BlockPos> nearestOf = new java.util.LinkedHashMap<>();
+        for (int dx = -radius; dx <= radius; dx += step) {
+            for (int dz = -radius; dz <= radius; dz += step) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    final net.minecraft.core.BlockPos pos = feet.offset(dx, dy, dz);
+                    final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+                    if (state.isAir()) {
+                        continue;
+                    }
+                    final String label = classifyNotable(state);
+                    if (label != null) {
+                        counts.merge(label, 1, Integer::sum);
+                        final net.minecraft.core.BlockPos existing = nearestOf.get(label);
+                        if (existing == null || pos.distSqr(feet) < existing.distSqr(feet)) {
+                            nearestOf.put(label, pos);
+                        }
                     }
                 }
             }
@@ -614,11 +618,29 @@ public final class NpcAgent {
             }
             first = false;
             sb.append(entry.getValue()).append("x ").append(entry.getKey());
-        }
-        if (nearest != null) {
-            sb.append(" (nearest ~").append((int) Math.sqrt(nearestDistSqr)).append(" blocks ahead)");
+            // Add direction + distance to the nearest of this type, so the NPC knows where to go.
+            final net.minecraft.core.BlockPos nearest = nearestOf.get(entry.getKey());
+            if (nearest != null) {
+                final String dir = directionLabel(feet, nearest);
+                sb.append(" [").append(dir).append(", ~").append((int) Math.sqrt(nearest.distSqr(feet))).append(" blocks]");
+            }
         }
         return sb.toString();
+    }
+
+    /** A compass-ish label for the direction from {@code from} to {@code to} (N/S/E/W + diagonal). */
+    private static String directionLabel(final net.minecraft.core.BlockPos from, final net.minecraft.core.BlockPos to) {
+        final int dx = to.getX() - from.getX();
+        final int dz = to.getZ() - from.getZ();
+        final String ns = dz < 0 ? "north" : (dz > 0 ? "south" : "");
+        final String ew = dx > 0 ? "east" : (dx < 0 ? "west" : "");
+        if (ns.isEmpty()) {
+            return ew;
+        }
+        if (ew.isEmpty()) {
+            return ns;
+        }
+        return ns + "-" + ew;
     }
 
     /** Classifies a block as "notable" for the passive glance, or null if it's ordinary. */
