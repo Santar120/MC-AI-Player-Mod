@@ -120,6 +120,8 @@ public final class NpcManager {
         // ---- Water safety (auto-swim, mod-side) ----
         /** True while water-safety steering is controlling the NPC's movement. */
         public boolean inWaterRescueActive = false;
+        /** Whether the NPC is currently standing in powder snow (notified to the LLM to move). */
+        public boolean inPowderSnow = false;
         /** The nearest dry-land block the NPC is swimming toward; recomputed periodically while swimming. */
         public net.minecraft.core.BlockPos swimShoreTarget;
         /** Whether the current explicit move command is allowed to cross water. */
@@ -1314,6 +1316,9 @@ public final class NpcManager {
                 state.tick++;
                 tickMining(mannequin, state, level);
                 tickWalking(mannequin, state, level);
+                // Powder snow awareness: detect when the NPC is standing in powder snow (which
+                // freezes/damages it) and notify the LLM so it can move to safety.
+                tickPowderSnowSafety(mannequin, state, level);
                 // DISABLED: Old hand-rolled water safety system.
                 // The NpcMob has built-in swimming behavior (Swim goal, buoyancy, air management).
                 // Kept here for reference; will be removed once the new system is fully validated.
@@ -2189,6 +2194,36 @@ public final class NpcManager {
      * afloat and steers toward a clear, supported standing position whenever it contacts water,
      * except when the NPC has an explicit through-water destination.
      */
+    /**
+     * Powder snow awareness: detect when the NPC is standing in powder snow (which freezes and
+     * damages it) and notify the LLM so it can move to safety. Powder snow is a hazard the NPC
+     * might otherwise not understand — it sees damage but not the cause. This tells it explicitly.
+     */
+    private static void tickPowderSnowSafety(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        final net.minecraft.core.BlockPos feet = mannequin.blockPosition();
+        final boolean inPowderSnow = level.getBlockState(feet).is(net.minecraft.world.level.block.Blocks.POWDER_SNOW)
+            || level.getBlockState(feet.above()).is(net.minecraft.world.level.block.Blocks.POWDER_SNOW);
+
+        if (inPowderSnow && !state.inPowderSnow) {
+            // Just entered powder snow — notify the LLM and the player.
+            state.inPowderSnow = true;
+            final String npcName = mannequin.getCustomName() != null ? mannequin.getCustomName().getString() : "NPC";
+            com.example.aiplayer.network.NpcSpeechPacket.sendToTrackers(mannequin,
+                "I'm standing in powder snow — it's freezing me! I need to move to solid ground!");
+            final MinecraftServer server = level.getServer();
+            if (server != null) {
+                NpcSession.append(server, mannequin.getUUID(), new NpcSession(NpcSession.ROLE_SYSTEM,
+                    "[POWDER SNOW HAZARD] You are standing in POWDER SNOW, which freezes and damages you "
+                    + "over time. Move to solid ground (non-powder-snow block) immediately to stop taking "
+                    + "freezing damage. This is why you're seeing damage — it's the powder snow, not a mob."));
+            }
+            LOGGER.info("NPC {} entered powder snow — notified to move to safety", npcName);
+        } else if (!inPowderSnow && state.inPowderSnow) {
+            // Left powder snow — clear the hazard state.
+            state.inPowderSnow = false;
+        }
+    }
+
     private static void tickWaterSafety(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
         final boolean wasInWater = state.inWaterRescueActive;
         final net.minecraft.core.BlockPos feet = mannequin.blockPosition();
