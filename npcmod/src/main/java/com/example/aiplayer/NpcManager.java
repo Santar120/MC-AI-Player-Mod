@@ -2398,6 +2398,13 @@ public final class NpcManager {
         if (state.tick % 40 == 0) {
             helpNearbyFriendInTrouble(mannequin, level);
         }
+
+        // Proactive defense: detect nearby hostiles and engage them before they become a threat.
+        // (Hostiles target Players by default and may ignore the NPC, so the NPC defends itself
+        // proactively rather than waiting to be attacked.)
+        if (state.tick % 30 == 0) {
+            tickProactiveDefense(mannequin, state, level);
+        }
     }
 
     /**
@@ -2504,6 +2511,49 @@ public final class NpcManager {
 
     private static String attackerName(final Mannequin mannequin, final net.minecraft.world.entity.LivingEntity attacker) {
         return attacker.getName().getString();
+    }
+
+    /**
+     * Proactive defense: scan for nearby hostile monsters and engage them before they become a
+     * threat. Hostiles target Players by default and may ignore the NPC, so rather than waiting to
+     * be attacked, the NPC proactively defends itself against nearby hostiles. Only engages when
+     * a hostile is close and the NPC isn't already mid-task (so it doesn't abandon important work).
+     */
+    private static void tickProactiveDefense(final Mannequin mannequin, final NpcState state, final ServerLevel level) {
+        // Don't interrupt mining/building or when very low health (flee instead of fight).
+        if (state.miningJob != null || mannequin.getHealth() <= 6.0F) {
+            return;
+        }
+        // Find the nearest hostile monster within engage range.
+        final double engageRange = 12.0;
+        final double engageRangeSqr = engageRange * engageRange;
+        net.minecraft.world.entity.LivingEntity nearestHostile = null;
+        double nearestDistSqr = engageRangeSqr;
+        for (final net.minecraft.world.entity.LivingEntity entity :
+                level.getEntitiesOfClass(net.minecraft.world.entity.LivingEntity.class,
+                    mannequin.getBoundingBox().inflate(engageRange, engageRange, engageRange),
+                    e -> !e.isDeadOrDying() && e instanceof net.minecraft.world.entity.monster.Monster)) {
+            final double distSqr = mannequin.distanceToSqr(entity);
+            if (distSqr < nearestDistSqr) {
+                nearestHostile = entity;
+                nearestDistSqr = distSqr;
+            }
+        }
+        if (nearestHostile == null) {
+            return;
+        }
+        // Engage: equip a weapon and hit the hostile.
+        equipActionItem(mannequin, stack ->
+            itemPathEndsWith(stack, "_sword")
+                || itemPathEndsWith(stack, "_axe")
+                || itemPathEndsWith(stack, "trident")
+                || itemPathEndsWith(stack, "mace"));
+        mannequin.swing(net.minecraft.world.InteractionHand.MAIN_HAND,
+            net.minecraft.world.item.component.SwingAnimation.DEFAULT, true);
+        nearestHostile.hurt(mannequin.damageSources().mobAttack(mannequin), 4.0F);
+        nearestHostile.knockback(0.4, mannequin.getX() - nearestHostile.getX(),
+            mannequin.getZ() - nearestHostile.getZ(),
+            mannequin.damageSources().mobAttack(mannequin), 4.0F, false);
     }
 
     /**
