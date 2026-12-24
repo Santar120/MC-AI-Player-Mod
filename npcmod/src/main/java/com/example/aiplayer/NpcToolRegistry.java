@@ -1839,6 +1839,13 @@ public final class NpcToolRegistry {
                 return "Shelter blocks were placed and verified, but the repair blueprint could not be saved. "
                     + "Do not mark the build step complete; check the server log and retry build_shelter.";
             }
+
+            // Place a door in the doorway (so the shelter is enclosed/protective, not an open gap).
+            // The doorway is a 2-block-high gap on the north (min-Z) side at dx = width/2. A door
+            // needs a wooden door item; if the NPC has one, place it. Otherwise note that a door is
+            // missing so the NPC knows to craft one.
+            final String doorNote = placeDoorInDoorway(level, origin, width, blueprint, activeServer);
+
             NpcData.setHome(npc, center);
             if (placed > 0) {
                 NpcData.addSkillXp(npc, NpcData.SKILL_BUILDING, placed * 5);
@@ -1847,7 +1854,54 @@ public final class NpcToolRegistry {
             return "Shelter complete and verified at (" + origin.getX() + ", " + origin.getY() + ", "
                 + origin.getZ() + "): " + targets.size() + "-block " + width + "x" + width
                 + " template (" + blockArg + "), placed " + placed
-                + " and reused " + alreadyPresent + " matching block(s). The build is saved for repair and protected from accidental mining.";
+                + " and reused " + alreadyPresent + " matching block(s). The build is saved for repair and protected from accidental mining."
+                + doorNote;
+        }
+
+        /**
+         * Places a wooden door in the shelter's doorway (the 2-block-high gap on the north side).
+         * Returns a note about the door status (placed, or missing and needs crafting).
+         */
+        private String placeDoorInDoorway(final net.minecraft.world.level.Level level,
+                                          final net.minecraft.core.BlockPos origin, final int width,
+                                          final NpcBlueprint blueprint, final MinecraftServer server) {
+            // The doorway occupies dx=width/2, dz=0, dy=0 and dy=1 (2 blocks high).
+            final net.minecraft.core.BlockPos doorBottom = origin.offset(width / 2, 0, 0);
+            final net.minecraft.core.BlockPos doorTop = origin.offset(width / 2, 1, 0);
+            // Find a wooden door in the inventory.
+            int doorSlot = -1;
+            for (int i = 0; i < NpcData.INVENTORY_SIZE; i++) {
+                final net.minecraft.world.item.ItemStack stack = NpcData.getItem(npc, i);
+                if (!stack.isEmpty() && net.minecraft.core.registries.BuiltInRegistries.ITEM
+                        .getKey(stack.getItem()).getPath().equals("oak_door")) {
+                    doorSlot = i;
+                    break;
+                }
+            }
+            if (doorSlot < 0) {
+                return " NOTE: no door placed — the doorway is open. Craft an oak door (from wood) "
+                    + "and place it in the doorway to fully enclose the shelter.";
+            }
+            // Place the bottom door block (facing north/south so it fits the wall).
+            final net.minecraft.world.item.ItemStack doorItem = NpcData.getItem(npc, doorSlot);
+            final net.minecraft.world.level.block.Block oakDoorBlock =
+                net.minecraft.core.registries.BuiltInRegistries.BLOCK.getValue(
+                    net.minecraft.resources.Identifier.tryParse("minecraft:oak_door"));
+            if (oakDoorBlock == null) {
+                return " NOTE: couldn't resolve the oak door block.";
+            }
+            final net.minecraft.world.level.block.state.BlockState doorState = oakDoorBlock.defaultBlockState();
+            if (level.setBlock(doorBottom, doorState, 3, 512)) {
+                // Consume one door from the stack.
+                final net.minecraft.world.item.ItemStack remaining = doorItem.copy();
+                remaining.shrink(1);
+                NpcData.setItem(npc, doorSlot, remaining.isEmpty()
+                    ? net.minecraft.world.item.ItemStack.EMPTY : remaining);
+                blueprint.setBlock(doorBottom, "minecraft:oak_door");
+                NpcBlueprint.save(server, npc.getUUID(), blueprint);
+                return " A wooden door was placed in the doorway.";
+            }
+            return " NOTE: couldn't place the door in the doorway (obstructed?).";
         }
 
         /**
