@@ -1692,6 +1692,14 @@ public final class NpcToolRegistry {
             }
 
             final java.util.List<net.minecraft.core.BlockPos> targets = shelterPositions(origin, width);
+            // 3D-PRINTER ORDER: sort blocks into layers by Y so the shelter builds bottom-up —
+            // floor/foundation first, then each wall layer, then the roof last. Like a 3D printer
+            // laying down one layer at a time. (The NPC doesn't need to physically move; it can be
+            // in the dead center while blocks are placed layer by layer.)
+            targets.sort(java.util.Comparator
+                .comparingInt((net.minecraft.core.BlockPos p) -> p.getY())
+                .thenComparingInt(net.minecraft.core.BlockPos::getZ)
+                .thenComparingInt(net.minecraft.core.BlockPos::getX));
             if (targets.isEmpty()) {
                 return "Internal shelter template error: no positions generated. No blocks were placed.";
             }
