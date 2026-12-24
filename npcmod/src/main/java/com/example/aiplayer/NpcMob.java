@@ -40,10 +40,10 @@ public class NpcMob extends Mob {
         // water as a barrier and tries to "walk" under it instead of swimming.
         this.setPathfindingMalus(net.minecraft.world.level.pathfinder.PathType.WATER, 1.0F);
         this.setPathfindingMalus(net.minecraft.world.level.pathfinder.PathType.WATER_BORDER, 1.0F);
-        // Register a FloatGoal so the NPC floats/swims in water instead of sinking. Without it, the
-        // NPC has no swim/float behavior and gravity pulls it down when it enters water.
-        this.goalSelector.addGoal(0, new net.minecraft.world.entity.ai.goal.FloatGoal(this,
-            net.minecraft.tags.FluidTags.WATER));
+        // Register a gentle swim-assist goal so the NPC floats/swims in water instead of sinking.
+        // (Uses a custom GentleSwimGoal rather than the vanilla FloatGoal, which floats entities
+        // aggressively to the surface and causes a ~2-4 block bobbing while swimming.)
+        this.goalSelector.addGoal(0, new GentleSwimGoal(this));
         this.jobManager = new NpcJobManager(this.getUUID());
     }
     
