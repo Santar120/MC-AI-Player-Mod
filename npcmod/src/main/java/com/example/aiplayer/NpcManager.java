@@ -2971,7 +2971,10 @@ public final class NpcManager {
             prompt.append("Time passes in the world. Consider your current state and recent events, then take ");
             prompt.append("one purposeful action suited to your situation. Choose among exploring, farming, forestry, ");
             prompt.append("building, crafting, fishing, socializing, or gathering a specific needed resource; mining is not the default. ");
-            prompt.append("Do NOT repeat something you already did or said recently — check your session history. ");
+            prompt.append("IMPORTANT: do something CONCRETE, not just wander. Moving is not an end in itself — ");
+            prompt.append("only move toward a specific purpose (a resource you spotted, a build site, water, home). ");
+            prompt.append("If you're not sure what to do, advance your current goal (settle down: water → shelter → farm) ");
+            prompt.append("rather than aimlessly roaming. Do NOT repeat something you already did or said recently — check your session history. ");
             // Movement efficiency: commit to long moves toward visible resources instead of short hops.
             prompt.append("When you spot a resource (wood, ore) or a destination in the distance, move a ");
             prompt.append("LONG way toward it in ONE move (up to 128 blocks) — don't hop a few blocks at a ");
@@ -3011,12 +3014,16 @@ public final class NpcManager {
                 // build a shelter. Pick ONE, save it, and COMMIT to it.
                 prompt.append("You have no long-term goal yet. Rather than wandering aimlessly, pick ONE ");
                 prompt.append("concrete goal and COMMIT to it — do NOT re-decide your purpose every turn. ");
-                prompt.append("A good first goal is: 'Gather wood and build a shelter/home' (gather wood ");
-                prompt.append("first, then build). You may choose a different goal if one fits your role or ");
-                prompt.append("surroundings better, but once you choose, STICK WITH IT. Check nearby NPC ");
-                prompt.append("goals so you don't duplicate them, then save your choice with set_goal and ");
-                prompt.append("work toward it across many turns. Flailing between goals looks aimless; ");
-                prompt.append("committing to one and making progress looks intentional. ");
+                prompt.append("A good first goal is to SETTLE DOWN: (1) find a good spot near WATER (a lake, ");
+                prompt.append("river, or pond — water is needed for farming and is a good home base); ");
+                prompt.append("(2) gather wood and build a shelter/home there with build_shelter; ");
+                prompt.append("(3) set up a farm nearby with the farm 'tend' action (plant, water, harvest). ");
+                prompt.append("Follow this settle-down progression: secure water + shelter + food before ");
+                prompt.append("exploring far or doing anything else. You may choose a different goal if one ");
+                prompt.append("fits your role or surroundings better, but once you choose, STICK WITH IT. ");
+                prompt.append("Check nearby NPC goals so you don't duplicate them, then save your choice with ");
+                prompt.append("set_goal and work toward it across many turns. Flailing between goals looks ");
+                prompt.append("aimless; committing to one and making progress looks intentional. ");
             }
         }
         if (hunger <= 6) {
