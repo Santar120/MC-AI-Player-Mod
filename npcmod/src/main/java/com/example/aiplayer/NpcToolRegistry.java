@@ -1661,12 +1661,17 @@ public final class NpcToolRegistry {
             }
 
             final net.minecraft.world.level.Level level = npc.level();
-            final net.minecraft.core.BlockPos origin = new net.minecraft.core.BlockPos(
+            net.minecraft.core.BlockPos origin = new net.minecraft.core.BlockPos(
                 arguments.get("x").getAsInt(), arguments.get("y").getAsInt(), arguments.get("z").getAsInt());
             final net.minecraft.core.BlockPos center = origin.offset(2, 0, 2);
             if (npc.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(center)) > MAX_SITE_DISTANCE) {
                 return "The shelter site is too far away. Move within 12 blocks of its center before building.";
             }
+
+            // GROUND-SNAP: the NPC may specify a Y that's above the actual ground (causing the shelter
+            // to float "above air"). Snap the shelter's floor down to sit on solid ground: find the
+            // highest solid block in the footprint and place the foundation directly on top of it.
+            origin = snapShelterToGround(level, origin, width);
 
             // AUTOMATED SITE PREP: flatten/clear the 5x5 footprint BEFORE validation, so the NPC can
             // build a shelter in one call without manually clearing the ground first. Removes plants,
@@ -1914,6 +1919,44 @@ public final class NpcToolRegistry {
          * Returns null on success, or an error string if the site can't be prepared (e.g. not enough
          * blocks to fill, protected territory).
          */
+        /**
+         * Ground-snap: adjust the shelter's origin Y so its floor sits directly on solid ground,
+         * rather than floating "above air" when the NPC specifies a Y that's too high. Finds the
+         * highest solid (non-air, non-fluid) block in the footprint and returns an origin whose
+         * floor (origin.y) is one block above the highest ground block.
+         */
+        private net.minecraft.core.BlockPos snapShelterToGround(final net.minecraft.world.level.Level level,
+                                                                final net.minecraft.core.BlockPos origin,
+                                                                final int footprintWidth) {
+            int highestGroundY = origin.getY() - 1; // default: assume current floor is on ground
+            boolean foundGround = false;
+            for (int dx = 0; dx < footprintWidth; dx++) {
+                for (int dz = 0; dz < footprintWidth; dz++) {
+                    // Scan down from a reasonable height to find the highest solid block in this column.
+                    for (int dy = 4; dy >= -8; dy--) {
+                        final net.minecraft.core.BlockPos probe = origin.offset(dx, dy, dz);
+                        if (!level.hasChunkAt(probe)) {
+                            continue;
+                        }
+                        final net.minecraft.world.level.block.state.BlockState state = level.getBlockState(probe);
+                        if (!state.isAir() && state.getFluidState().isEmpty()
+                                && !state.getCollisionShape(level, probe).isEmpty()) {
+                            if (probe.getY() > highestGroundY) {
+                                highestGroundY = probe.getY();
+                                foundGround = true;
+                            }
+                            break; // highest solid block in this column found
+                        }
+                    }
+                }
+            }
+            if (!foundGround) {
+                return origin; // no ground found; leave as-is
+            }
+            // Place the shelter floor one block above the highest ground block.
+            return new net.minecraft.core.BlockPos(origin.getX(), highestGroundY + 1, origin.getZ());
+        }
+
         private String prepareShelterSite(final net.minecraft.world.level.Level level,
                                           final net.minecraft.core.BlockPos origin,
                                           final net.minecraft.world.level.block.Block shelterBlock,
