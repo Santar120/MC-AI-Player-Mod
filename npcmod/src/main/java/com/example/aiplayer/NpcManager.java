@@ -3024,6 +3024,16 @@ public final class NpcManager {
                 prompt.append("Check nearby NPC goals so you don't duplicate them, then save your choice with ");
                 prompt.append("set_goal and work toward it across many turns. Flailing between goals looks ");
                 prompt.append("aimless; committing to one and making progress looks intentional. ");
+            } else {
+                // Has a goal but NO active plan: this is where the NPC drifts. Push it to turn the
+                // goal into an active plan and keep working it, rather than re-deciding each turn.
+                prompt.append("Your long-term goal is: \"").append(goal).append("\". You have NO active plan ");
+                prompt.append("right now — that's why you're drifting. Create an active plan toward this goal ");
+                prompt.append("with set_plan (break it into ordered subtasks, gathering prerequisites first), ");
+                prompt.append("then work through it step by step across turns. Do NOT abandon or re-decide your ");
+                prompt.append("goal just because you don't have a plan yet — the goal is your purpose; the plan ");
+                prompt.append("is how you get there. If you're mid-way through something that serves this goal, ");
+                prompt.append("make it a plan and continue. Stick with the goal until it's genuinely achieved. ");
             }
         }
         if (hunger <= 6) {
