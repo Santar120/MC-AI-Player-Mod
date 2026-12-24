@@ -33,9 +33,10 @@ public class GentleSwimGoal extends Goal {
         // Only counteract sinking: if the NPC is falling (negative Y velocity) in water, apply a
         // gentle upward nudge. This keeps it afloat without the aggressive surface-floating bob.
         if (velocity.y < 0.0) {
-            // Gentle upward force proportional to how fast it's sinking (capped), so it floats
-            // smoothly rather than popping to the surface.
-            final double upward = Math.min(0.08, -velocity.y * 0.5 + 0.02);
+            // Upward force proportional to how fast it's sinking (capped). Tuned to be strong enough
+            // for the NPC to propel itself UP and out of the water onto land (jump the water's edge),
+            // but gentler than the vanilla FloatGoal so it doesn't bob 2-4 blocks while swimming.
+            final double upward = Math.min(0.16, -velocity.y * 0.9 + 0.06);
             mob.setDeltaMovement(velocity.x, velocity.y + upward, velocity.z);
         }
     }
