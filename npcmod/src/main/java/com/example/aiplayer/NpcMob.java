@@ -35,6 +35,11 @@ public class NpcMob extends Mob {
         // cleanup. If the brain is lost, the NPC becomes a "face without a body" (no pathfinding,
         // moves fail). Persistence keeps it alive alongside the face.
         this.setPersistenceRequired();
+        // Make the NPC willing to swim through water: lower the water pathfinding malus so it will
+        // path/swim across water instead of avoiding it (and sinking). Without this, the NPC treats
+        // water as a barrier and tries to "walk" under it instead of swimming.
+        this.setPathfindingMalus(net.minecraft.world.level.pathfinder.PathType.WATER, 1.0F);
+        this.setPathfindingMalus(net.minecraft.world.level.pathfinder.PathType.WATER_BORDER, 1.0F);
         this.jobManager = new NpcJobManager(this.getUUID());
     }
     
